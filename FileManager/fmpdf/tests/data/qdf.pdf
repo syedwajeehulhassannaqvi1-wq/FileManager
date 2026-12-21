@@ -1,0 +1,230 @@
+%PDF-1.3
+%¿÷¢þ
+%QDF-1.0
+
+%% Original object ID: 6 0
+1 0 obj
+<<
+  /PageMode /UseNone
+  /Pages 3 0 R
+  /Type /Catalog
+>>
+endobj
+
+%% Original object ID: 7 0
+2 0 obj
+<<
+  /Author (anonymous)
+  /CreationDate (D:20261215234037+00'00')
+  /Creator (anonymous)
+  /Keywords ()
+  /ModDate (D:20261215234037+00'00')
+  /Producer (ReportLab PDF Library - \(opensource\))
+  /Subject (unspecified)
+  /Title (untitled)
+  /Trapped /False
+>>
+endobj
+
+%% Original object ID: 8 0
+3 0 obj
+<<
+  /Count 3
+  /Kids [
+    4 0 R
+    5 0 R
+    6 0 R
+  ]
+  /Type /Pages
+>>
+endobj
+
+%% Page 1
+%% Original object ID: 3 0
+4 0 obj
+<<
+  /Contents 7 0 R
+  /MediaBox [
+    0
+    0
+    595.2756
+    841.8898
+  ]
+  /Parent 3 0 R
+  /Resources <<
+    /Font 9 0 R
+    /ProcSet [
+      /PDF
+      /Text
+      /ImageB
+      /ImageC
+      /ImageI
+    ]
+  >>
+  /Rotate 0
+  /Trans <<
+  >>
+  /Type /Page
+>>
+endobj
+
+%% Page 2
+%% Original object ID: 4 0
+5 0 obj
+<<
+  /Contents 10 0 R
+  /MediaBox [
+    0
+    0
+    595.2756
+    841.8898
+  ]
+  /Parent 3 0 R
+  /Resources <<
+    /Font 9 0 R
+    /ProcSet [
+      /PDF
+      /Text
+      /ImageB
+      /ImageC
+      /ImageI
+    ]
+  >>
+  /Rotate 0
+  /Trans <<
+  >>
+  /Type /Page
+>>
+endobj
+
+%% Page 3
+%% Original object ID: 5 0
+6 0 obj
+<<
+  /Contents 12 0 R
+  /MediaBox [
+    0
+    0
+    595.2756
+    841.8898
+  ]
+  /Parent 3 0 R
+  /Resources <<
+    /Font 9 0 R
+    /ProcSet [
+      /PDF
+      /Text
+      /ImageB
+      /ImageC
+      /ImageI
+    ]
+  >>
+  /Rotate 0
+  /Trans <<
+  >>
+  /Type /Page
+>>
+endobj
+
+%% Contents for page 1
+%% Original object ID: 9 0
+7 0 obj
+<<
+  /Length 8 0 R
+>>
+stream
+1 0 0 1 0 0 cm  BT /F1 12 Tf 14.4 TL ET
+BT /F1 12 Tf 14.4 TL ET
+BT 1 0 0 1 60 800 Tm (The quick brown fox jumps over the lazy dog.) Tj T* ET
+BT 1 0 0 1 60 782 Tm (Pack my box with five dozen liquor jugs 0123456789.) Tj T* ET
+BT 1 0 0 1 60 764 Tm (How vexingly quick daft zebras jump! \(parentheses\) [brackets] {braces}) Tj T* ET
+BT 1 0 0 1 60 746 Tm (Email: someone@example.com, price: $12.50 + 15% tax = $14.38) Tj T* ET
+ 
+endstream
+endobj
+
+8 0 obj
+425
+endobj
+
+%% Original object ID: 1 0
+9 0 obj
+<<
+  /F1 14 0 R
+>>
+endobj
+
+%% Contents for page 2
+%% Original object ID: 10 0
+10 0 obj
+<<
+  /Length 11 0 R
+>>
+stream
+1 0 0 1 0 0 cm  BT /F1 12 Tf 14.4 TL ET
+BT /F1 12 Tf 14.4 TL ET
+BT 1 0 0 1 60 800 Tm (Second page, first line.) Tj T* ET
+BT 1 0 0 1 60 782 Tm (Second page, second line.) Tj T* ET
+ 
+endstream
+endobj
+
+11 0 obj
+181
+endobj
+
+%% Contents for page 3
+%% Original object ID: 11 0
+12 0 obj
+<<
+  /Length 13 0 R
+>>
+stream
+1 0 0 1 0 0 cm  BT /F1 12 Tf 14.4 TL ET
+BT /F1 12 Tf 14.4 TL ET
+BT 1 0 0 1 60 800 Tm (Third page only has one line.) Tj T* ET
+ 
+endstream
+endobj
+
+13 0 obj
+128
+endobj
+
+%% Original object ID: 2 0
+14 0 obj
+<<
+  /BaseFont /Helvetica
+  /Encoding /WinAnsiEncoding
+  /Name /F1
+  /Subtype /Type1
+  /Type /Font
+>>
+endobj
+
+xref
+0 15
+0000000000 65535 f 
+0000000052 00000 n 
+0000000154 00000 n 
+0000000458 00000 n 
+0000000587 00000 n 
+0000000902 00000 n 
+0000001218 00000 n 
+0000001547 00000 n 
+0000002027 00000 n 
+0000002074 00000 n 
+0000002160 00000 n 
+0000002398 00000 n 
+0000002470 00000 n 
+0000002655 00000 n 
+0000002703 00000 n 
+trailer <<
+  /Info 2 0 R
+  /Root 1 0 R
+  /Size 15
+  /ID [<3085f51552379ddf16627a39bcf5ccda><d63edc9d1af73c3545d43939b441b713>]
+>>
+startxref
+2822
+%%EOF

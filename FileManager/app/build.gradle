@@ -1,0 +1,75 @@
+plugins {
+    id 'com.android.application'
+}
+
+// versionCode always increases with every build, so each new APK installs over the old one
+def autoVersionCode = (int) (System.currentTimeMillis() / 60000L)
+
+android {
+    namespace 'com.wajeeh.filemanager'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.wajeeh.filemanager'
+        minSdk 24
+        targetSdk 34
+        versionCode autoVersionCode
+        versionName '1.0.' + autoVersionCode
+    }
+
+    signingConfigs {
+        release {
+            // Same key every build => updates install over the old app without uninstalling
+            storeFile file('keystore/release.jks')
+            storePassword 'filemanager123'
+            keyAlias 'filemanager'
+            keyPassword 'filemanager123'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+        debug {
+            signingConfig signingConfigs.release
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += [
+                    'META-INF/LICENSE.txt', 'META-INF/LICENSE.md', 'META-INF/LICENSE',
+                    'META-INF/NOTICE.txt', 'META-INF/NOTICE', 'META-INF/NOTICE.md',
+                    'META-INF/DEPENDENCIES.txt', 'META-INF/DEPENDENCIES', 'META-INF/INDEX.LIST'
+            ]
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    lint {
+        abortOnError false
+        checkReleaseBuilds false
+    }
+}
+
+dependencies {
+
+
+    // Pictures and sound: our own engines. fmengine = player, fmedit = video / audio editor (cut, join, speed, size,
+    // bitrate). Both use only the codecs and OpenGL that Android has built in, no media library.
+    implementation project(':fmpdf')   // our own PDF library (password, text of pages)
+
+    // Archives: zip (also with password), 7z, tar, tar.gz, tar.bz2, tar.xz, gz, bz2, xz.
+    // Our own archive library (zip, tar, bzip2, xz, 7z), written for this project
+    implementation project(':fmarchive')
+
+    // Our own player library (subtitles, equalizer, speed change). The player engine itself is in
+    // app/src/main/java/com/wajeeh/fmengine and uses only the decoders that Android has built in.
+    implementation project(':fmplayer')
+}
