@@ -1,0 +1,1375 @@
+package com.wajeeh.filemanager;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.database.Cursor;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.OpenableColumns;
+import android.view.Gravity;
+import android.view.Surface;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.wajeeh.fmedit.MediaTranscoder;
+import com.wajeeh.fmengine.FmPlayer;
+import com.wajeeh.fmengine.FmVideoLayout;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Locale;
+
+/**
+ * Media Studio editor. Looks like the player (Play/Pause on top, Back 10 s left, Forward 10 s right)
+ * and adds Start/End markers with their own millisecond and minute settings, trim, delete between
+ * markers, compress and (video only) mute. The original file is never changed: every result is
+ * saved as a new file in the folder "Media Studio". Everything is done by our own engines: the preview by
+ * fmengine (FmPlayer), cutting / joining / speed / size / bitrate by fmedit (MediaTranscoder), and the sound
+ * effects by AudioShrinker. No third-party media library is used.
+ */
+public class StudioEditorActivity extends Activity {
+
+    private static final String[] MS_LABELS = {
+            "1 millisecond", "5 milliseconds", "10 milliseconds", "50 milliseconds",
+            "100 milliseconds", "250 milliseconds", "500 milliseconds", "1 second",
+            "2 seconds", "5 seconds", "10 seconds", "30 seconds", "1 minute"};
+    private static final long[] MS_VALUES = {
+            1, 5, 10, 50, 100, 250, 500, 1000, 2000, 5000, 10000, 30000, 60000};
+    private static final String[] MIN_LABELS = {
+            "1 minute", "5 minutes", "10 minutes", "15 minutes", "30 minutes"};
+    private static final long[] MIN_VALUES = {1, 5, 10, 15, 30};
+
+    /** Settings of one marker: its own milliseconds combo box + checkbox and minutes combo box + checkbox. */
+    private class Group {
+        final String name;
+        Spinner msSp, minSp;
+        CheckBox msCb, minCb;
+
+        Group(String name) {
+            this.name = name;
+        }
+
+        long step() {
+            long s = 0;
+            if (msCb.isChecked()) s += MS_VALUES[msSp.getSelectedItemPosition()];
+            if (minCb.isChecked()) s += MIN_VALUES[minSp.getSelectedItemPosition()] * 60000L;
+            return s;
+        }
+
+        String describe() {
+            StringBuilder sb = new StringBuilder();
+            if (msCb.isChecked()) sb.append(MS_LABELS[msSp.getSelectedItemPosition()]);
+            if (minCb.isChecked()) {
+                if (sb.length() > 0) sb.append(" plus ");
+                sb.append(MIN_LABELS[minSp.getSelectedItemPosition()]);
+            }
+            return sb.toString();
+        }
+    }
+
+    /** The length or position is not known. */
+    private static final long UNKNOWN = -1;
+
+    private FmPlayer player;
+    private Uri uri;
+    private String fileName = "media";
+    private boolean hasVideo = false;
+    private boolean isVideoKnown = false;
+
+    private long startMs = -1;
+    private long endMs = -1;
+    private long previewEnd = -1;
+
+    private Button playBtn;
+    private Button muteBtn;
+    private Button extractBtn, volumeBtn, fadeBtn, speedBtn, joinBtn;
+    private TextView info;
+    private FmVideoLayout videoView;
+    private RadioButton useStart;
+    private Group startG;
+    private Group endG;
+
+    private AlertDialog progressDlg;
+    private boolean exporting = false;
+    private String lastInfo = "";
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            updateInfo();
+            if (previewEnd >= 0 && player != null && player.getTimeMs() >= previewEnd) {
+                player.pause();
+                previewEnd = -1;
+                announce("Preview finished");
+            }
+            handler.postDelayed(this, 500);
+        }
+    };
+
+    // ------------------------------------------------------------------ setup
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        uri = findUri();
+        if (uri == null) {
+            Toast.makeText(this, "No file to edit", Toast.LENGTH_LONG).show();
+            Logger.log("Media Studio started without a file");
+            finish();
+            return;
+        }
+        fileName = displayName(uri);
+        setTitle("Edit: " + fileName);
+        Logger.log("Media Studio edit: " + uri);
+
+        buildUi();
+        startPlayer();
+    }
+
+    private Uri findUri() {
+        try {
+            String path = getIntent().getStringExtra("path");
+            if (path != null) return Uri.fromFile(new File(path));
+            Uri u = getIntent().getData();
+            if (u != null) return u;
+            if (Intent.ACTION_SEND_MULTIPLE.equals(getIntent().getAction())) {
+                ArrayList<Uri> list = getIntent().getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                if (list != null && !list.isEmpty()) return list.get(0);
+            }
+            return (Uri) getIntent().getParcelableExtra(Intent.EXTRA_STREAM);
+        } catch (Throwable t) {
+            Logger.log("Media Studio findUri error", t);
+            return null;
+        }
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    private Button makeButton(String text, String desc, float size) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setContentDescription(desc);
+        b.setTextSize(size);
+        b.setAllCaps(false);
+        return b;
+    }
+
+    private TextView makeLabel(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(16);
+        t.setTextColor(0xFF000000);
+        t.setPadding(dp(4), dp(8), dp(4), 0);
+        return t;
+    }
+
+    private TextView makeHeading(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(20);
+        t.setTextColor(0xFF000000);
+        t.setPadding(dp(4), dp(18), dp(4), dp(4));
+        Util.setHeading(t);
+        return t;
+    }
+
+    private LinearLayout.LayoutParams matchWrap() {
+        return new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    }
+
+    private LinearLayout.LayoutParams weight() {
+        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    }
+
+    private void buildUi() {
+        int pad = dp(12);
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, pad, pad, pad);
+        sv.addView(root);
+        outer.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // ---- same place as the normal player: Play/Pause on top, Back 10 s left, Forward 10 s right
+        playBtn = makeButton("Pause", "Play or Pause", 18);
+        root.addView(playBtn, matchWrap());
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button rew = makeButton("Back 10 s", "Rewind 10 seconds", 18);
+        Button fwd = makeButton("Forward 10 s", "Forward 10 seconds", 18);
+        row.addView(rew, weight());
+        row.addView(fwd, weight());
+        root.addView(row, matchWrap());
+
+        // ---- two extra buttons: custom back / custom forward (use the milliseconds / minutes settings)
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        Button cRew = makeButton("Custom Back", "Custom rewind by the selected milliseconds or minutes", 16);
+        Button cFwd = makeButton("Custom Forward", "Custom forward by the selected milliseconds or minutes", 16);
+        row2.addView(cRew, weight());
+        row2.addView(cFwd, weight());
+        root.addView(row2, matchWrap());
+
+        root.addView(makeLabel("Custom Back and Custom Forward use the settings of:"));
+        RadioGroup rg = new RadioGroup(this);
+        rg.setOrientation(RadioGroup.VERTICAL);
+        useStart = new RadioButton(this);
+        useStart.setText("Start Marker settings");
+        useStart.setTextSize(16);
+        useStart.setId(View.generateViewId());
+        RadioButton useEnd = new RadioButton(this);
+        useEnd.setText("End Marker settings");
+        useEnd.setTextSize(16);
+        useEnd.setId(View.generateViewId());
+        rg.addView(useStart);
+        rg.addView(useEnd);
+        useStart.setChecked(true);
+        root.addView(rg, matchWrap());
+
+        info = new TextView(this);
+        info.setTextSize(16);
+        info.setTextColor(0xFF000000);
+        info.setPadding(dp(4), dp(10), dp(4), dp(10));
+        root.addView(info, matchWrap());
+
+        videoView = new FmVideoLayout(this);
+        videoView.setVisibility(View.GONE);
+        videoView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        root.addView(videoView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(200)));
+
+        // ---- Start Marker settings
+        startG = new Group("Start");
+        root.addView(makeHeading("Start Marker settings"));
+        addMarkerSettings(root, startG, true);
+
+        // ---- End Marker settings
+        endG = new Group("End");
+        root.addView(makeHeading("End Marker settings"));
+        addMarkerSettings(root, endG, false);
+
+        // ---- editing actions
+        root.addView(makeHeading("Editing"));
+        Button trimBtn = makeButton("Trim: keep only the part between the markers",
+                "Trim. Keep only the part between the Start Marker and the End Marker", 16);
+        root.addView(trimBtn, matchWrap());
+        Button previewBtn = makeButton("Preview the part between the markers",
+                "Preview. Play only the part between the Start Marker and the End Marker", 16);
+        root.addView(previewBtn, matchWrap());
+        Button clearBtn = makeButton("Clear both markers", "Clear Start Marker and End Marker", 16);
+        root.addView(clearBtn, matchWrap());
+        Button compressBtn = makeButton("Reduce file size (compress)",
+                "Reduce the size of this file", 16);
+        root.addView(compressBtn, matchWrap());
+        // Mute exists for video only (audio has no mute option)
+        muteBtn = makeButton("Mute video (remove the sound completely)",
+                "Mute video. Remove the sound of this video completely", 16);
+        muteBtn.setVisibility(View.GONE);
+        root.addView(muteBtn, matchWrap());
+        extractBtn = makeButton("Extract the sound (save it as an audio file)",
+                "Extract the sound of this video and save it as an audio file", 16);
+        root.addView(extractBtn, matchWrap());
+        volumeBtn = makeButton("Volume: make louder or quieter",
+                "Volume. Make the sound louder or quieter", 16);
+        root.addView(volumeBtn, matchWrap());
+        fadeBtn = makeButton("Fade in and fade out",
+                "Fade in and fade out. The sound slowly starts or slowly ends", 16);
+        root.addView(fadeBtn, matchWrap());
+        speedBtn = makeButton("Change speed (faster or slower)",
+                "Change the speed. The voice keeps its pitch", 16);
+        root.addView(speedBtn, matchWrap());
+        joinBtn = makeButton("Join with other audio files",
+                "Join this audio with other audio files into one file", 16);
+        root.addView(joinBtn, matchWrap());
+        updateTypeButtons();
+
+        // ---- bottom of the screen: Start Marker, End Marker, Delete between markers
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(Gravity.CENTER_VERTICAL);
+        bottom.setPadding(dp(4), dp(4), dp(4), dp(4));
+        Button startBtn = makeButton("Start Marker", "Start Marker. Set the starting point at the current position", 14);
+        Button endBtn = makeButton("End Marker", "End Marker. Set the ending point at the current position", 14);
+        Button delBtn = makeButton("Delete Between Markers",
+                "Delete the part between the Start Marker and the End Marker", 14);
+        bottom.addView(startBtn, weight());
+        bottom.addView(endBtn, weight());
+        bottom.addView(delBtn, weight());
+        outer.addView(bottom, matchWrap());
+
+        setContentView(outer);
+
+        // ---- clicks
+        playBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (player == null) return;
+                previewEnd = -1;
+                if (player.isPlaying()) {
+                    player.pause();
+                } else {
+                    player.play();   // at the end of the file it starts again from the beginning
+                }
+            }
+        });
+        rew.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { moveBy(-10000, "Back 10 seconds"); }
+        });
+        fwd.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { moveBy(10000, "Forward 10 seconds"); }
+        });
+        cRew.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { customMove(-1); }
+        });
+        cFwd.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { customMove(1); }
+        });
+        startBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (player == null) return;
+                startMs = player.getTimeMs();
+                announce("Start marker set at " + fmt(startMs));
+                updateInfo();
+            }
+        });
+        endBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (player == null) return;
+                endMs = player.getTimeMs();
+                announce("End marker set at " + fmt(endMs));
+                updateInfo();
+            }
+        });
+        delBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doDeleteBetween(); }
+        });
+        trimBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doTrim(); }
+        });
+        previewBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doPreview(); }
+        });
+        clearBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startMs = -1;
+                endMs = -1;
+                announce("Both markers cleared");
+                updateInfo();
+            }
+        });
+        compressBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doCompress(); }
+        });
+        muteBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doMute(); }
+        });
+        extractBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doExtractAudio(); }
+        });
+        volumeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doVolume(); }
+        });
+        fadeBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doFade(); }
+        });
+        speedBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doSpeed(); }
+        });
+        joinBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { doJoin(); }
+        });
+    }
+
+    private void addMarkerSettings(LinearLayout root, final Group g, final boolean isStart) {
+        String n = g.name + " Marker";
+
+        LinearLayout nudge = new LinearLayout(this);
+        nudge.setOrientation(LinearLayout.HORIZONTAL);
+        Button back = makeButton(n + " Back", "Move the " + n + " backward by the selected time", 16);
+        Button fwd = makeButton(n + " Forward", "Move the " + n + " forward by the selected time", 16);
+        nudge.addView(back, weight());
+        nudge.addView(fwd, weight());
+        root.addView(nudge, matchWrap());
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { nudgeMarker(isStart, -1); }
+        });
+        fwd.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { nudgeMarker(isStart, 1); }
+        });
+
+        root.addView(makeLabel(n + " milliseconds amount"));
+        g.msSp = new Spinner(this);
+        g.msSp.setPrompt(n + " milliseconds amount");
+        g.msSp.setContentDescription(n + " milliseconds amount");
+        ArrayAdapter<String> a1 = new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_item, MS_LABELS);
+        a1.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        g.msSp.setAdapter(a1);
+        g.msSp.setSelection(4); // 100 milliseconds
+        root.addView(g.msSp, matchWrap());
+
+        g.msCb = new CheckBox(this);
+        g.msCb.setText("Use milliseconds for " + n);
+        g.msCb.setTextSize(16);
+        g.msCb.setMinHeight(dp(48));
+        g.msCb.setChecked(true);
+        root.addView(g.msCb, matchWrap());
+
+        root.addView(makeLabel(n + " minutes amount"));
+        g.minSp = new Spinner(this);
+        g.minSp.setPrompt(n + " minutes amount");
+        g.minSp.setContentDescription(n + " minutes amount");
+        ArrayAdapter<String> a2 = new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_item, MIN_LABELS);
+        a2.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        g.minSp.setAdapter(a2);
+        root.addView(g.minSp, matchWrap());
+
+        g.minCb = new CheckBox(this);
+        g.minCb.setText("Use minutes for " + n);
+        g.minCb.setTextSize(16);
+        g.minCb.setMinHeight(dp(48));
+        g.minCb.setChecked(false);
+        root.addView(g.minCb, matchWrap());
+    }
+
+    // ------------------------------------------------------------------ player
+
+    private void startPlayer() {
+        try {
+            player = new FmPlayer(this);
+            player.setListener(new FmPlayer.Listener() {
+                @Override public void onPrepared(long lengthMs) {
+                    boolean v = player != null && player.hasVideo();
+                    hasVideo = v;
+                    isVideoKnown = true;
+                    videoView.setVisibility(v ? View.VISIBLE : View.GONE);
+                    updateTypeButtons();
+                }
+
+                @Override public void onPlayingChanged(boolean playing) {
+                    playBtn.setText(playing ? "Pause" : "Play");
+                }
+
+                @Override public void onEnded() {
+                    playBtn.setText("Play");
+                }
+
+                @Override public void onError(String message) {
+                    Logger.log("Media Studio player error: " + message);
+                    Toast.makeText(StudioEditorActivity.this,
+                            "Cannot play this file: " + message, Toast.LENGTH_LONG).show();
+                }
+
+                @Override public void onMessage(String message) {
+                }
+
+                @Override public void onVideoSize(int width, int height) {
+                    videoView.setVideoSize(width, height);
+                }
+
+                @Override public void onSubtitle(String textOrNull) {
+                }
+
+                @Override public void onTracksChanged() {
+                }
+            });
+            videoView.setSurfaceListener(new FmVideoLayout.SurfaceListener() {
+                @Override public void surfaceReady(Surface s) {
+                    if (player != null) player.setSurface(s);
+                }
+
+                @Override public void surfaceGone() {
+                    if (player != null) player.setSurface(null);
+                }
+            });
+            player.open(uri, 0);
+            player.play();
+        } catch (Throwable t) {
+            Logger.log("Media Studio player init error", t);
+            Toast.makeText(this, "Player could not start", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private long duration() {
+        if (player == null) return UNKNOWN;
+        long d = player.getLengthMs();
+        return d > 0 ? d : UNKNOWN;
+    }
+
+    /** Moves to this time (inside the file) and returns the time that was really used. */
+    private long seekClamped(long ms) {
+        if (player == null) return 0;
+        long dur = duration();
+        if (ms < 0) ms = 0;
+        if (dur != UNKNOWN && ms > dur) ms = dur;
+        player.seekTo(ms);
+        return ms;
+    }
+
+    private void moveBy(long delta, String what) {
+        if (player == null) return;
+        previewEnd = -1;
+        long to = seekClamped(player.getTimeMs() + delta);
+        announce(what + ", position " + fmt(to));
+        updateInfo();
+    }
+
+    private void customMove(int dir) {
+        Group g = useStart.isChecked() ? startG : endG;
+        long step = g.step();
+        if (step <= 0) {
+            Toast.makeText(this, "Please tick Use milliseconds or Use minutes in the "
+                    + g.name + " Marker settings", Toast.LENGTH_LONG).show();
+            return;
+        }
+        moveBy(dir * step, (dir < 0 ? "Custom back " : "Custom forward ") + g.describe());
+    }
+
+    private void nudgeMarker(boolean isStart, int dir) {
+        if (player == null) return;
+        Group g = isStart ? startG : endG;
+        long cur = isStart ? startMs : endMs;
+        if (cur < 0) {
+            Toast.makeText(this, "First set the " + g.name + " Marker with the button at the bottom",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        long step = g.step();
+        if (step <= 0) {
+            Toast.makeText(this, "Please tick Use milliseconds or Use minutes in the "
+                    + g.name + " Marker settings", Toast.LENGTH_LONG).show();
+            return;
+        }
+        long v = cur + dir * step;
+        long dur = duration();
+        if (v < 0) v = 0;
+        if (dur != UNKNOWN && v > dur) v = dur;
+        if (isStart) startMs = v; else endMs = v;
+        previewEnd = -1;
+        seekClamped(v);
+        announce(g.name + " marker moved to " + fmt(v));
+        updateInfo();
+    }
+
+    private void doPreview() {
+        if (player == null) return;
+        long s = startMs >= 0 ? startMs : 0;
+        long e = endMs;
+        if (e >= 0 && e <= s) {
+            Toast.makeText(this, "The End Marker must be after the Start Marker", Toast.LENGTH_LONG).show();
+            return;
+        }
+        seekClamped(s);
+        previewEnd = e;
+        player.play();
+        announce("Preview started from " + fmt(s));
+    }
+
+    // ------------------------------------------------------------------ text helpers
+
+    private String fmt(long ms) {
+        if (ms < 0) ms = 0;
+        long h = ms / 3600000L;
+        long m = (ms % 3600000L) / 60000L;
+        long s = (ms % 60000L) / 1000L;
+        long milli = ms % 1000L;
+        if (h > 0) return String.format(Locale.US, "%d:%02d:%02d.%03d", h, m, s, milli);
+        return String.format(Locale.US, "%d:%02d.%03d", m, s, milli);
+    }
+
+    private void announce(String text) {
+        try {
+            info.announceForAccessibility(text);
+        } catch (Throwable ignored) {
+        }
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    }
+
+    private void updateInfo() {
+        if (player == null || info == null) return;
+        long dur = duration();
+        String d = (dur == UNKNOWN) ? "unknown" : fmt(dur);
+        String s = "Position " + fmt(player.getTimeMs()) + " of " + d
+                + ". Start marker: " + (startMs >= 0 ? fmt(startMs) : "not set")
+                + ". End marker: " + (endMs >= 0 ? fmt(endMs) : "not set") + ".";
+        if (!s.equals(lastInfo)) {
+            lastInfo = s;
+            info.setText(s);
+        }
+    }
+
+    private String displayName(Uri u) {
+        try {
+            if ("content".equals(u.getScheme())) {
+                Cursor c = getContentResolver().query(u, null, null, null, null);
+                if (c != null) {
+                    try {
+                        int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        if (idx >= 0 && c.moveToFirst()) {
+                            String n = c.getString(idx);
+                            if (n != null) return n;
+                        }
+                    } finally {
+                        c.close();
+                    }
+                }
+            }
+            String last = u.getLastPathSegment();
+            if (last != null) return last;
+        } catch (Throwable ignored) {
+        }
+        return "media";
+    }
+
+    private boolean isVideoFile() {
+        if (isVideoKnown) return hasVideo;
+        return Util.VIDEO.contains(Util.ext(fileName));
+    }
+
+    // ------------------------------------------------------------------ editing operations
+
+    /** A part of this file in the new editor: times in milliseconds, to < 0 means to the end. */
+    private MediaTranscoder.Clip clip(Uri u, long fromMs, long toMs) {
+        return new MediaTranscoder.Clip(u, fromMs > 0 ? fromMs * 1000L : 0, toMs >= 0 ? toMs * 1000L : -1);
+    }
+
+    /** A new job for this file: the picture is used when the file is a video. */
+    private MediaTranscoder.Job newJob() {
+        MediaTranscoder.Job j = new MediaTranscoder.Job();
+        j.video = isVideoFile();
+        j.audio = true;
+        return j;
+    }
+
+    private boolean checkReady() {
+        if (player == null) return false;
+        if (exporting) {
+            Toast.makeText(this, "Please wait, another edit is running", Toast.LENGTH_LONG).show();
+            return false;
+        }
+        return true;
+    }
+
+    private void doTrim() {
+        if (!checkReady()) return;
+        if (startMs < 0 && endMs < 0) {
+            Toast.makeText(this, "Set the Start Marker and/or the End Marker first", Toast.LENGTH_LONG).show();
+            return;
+        }
+        long s = startMs >= 0 ? startMs : 0;
+        long e = endMs;
+        if (e >= 0 && e <= s) {
+            Toast.makeText(this, "The End Marker must be after the Start Marker", Toast.LENGTH_LONG).show();
+            return;
+        }
+        MediaTranscoder.Job job = newJob();
+        job.clips.add(clip(uri, s, e));
+        askNameAndTranscode("_trimmed", job);
+    }
+
+    private void doDeleteBetween() {
+        if (!checkReady()) return;
+        if (startMs < 0 || endMs < 0) {
+            Toast.makeText(this, "Set both the Start Marker and the End Marker first", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (endMs <= startMs) {
+            Toast.makeText(this, "The End Marker must be after the Start Marker", Toast.LENGTH_LONG).show();
+            return;
+        }
+        long dur = duration();
+        MediaTranscoder.Job job = newJob();
+        if (startMs > 0) {
+            job.clips.add(clip(uri, 0, startMs));
+        }
+        if (dur == UNKNOWN || endMs < dur) {
+            job.clips.add(clip(uri, endMs, -1));
+        }
+        if (job.clips.isEmpty()) {
+            Toast.makeText(this, "Nothing would be left after deleting", Toast.LENGTH_LONG).show();
+            return;
+        }
+        askNameAndTranscode("_cut", job);
+    }
+
+    private void doMute() {
+        if (!checkReady()) return;
+        if (!isVideoFile()) {
+            Toast.makeText(this, "Mute is only for video", Toast.LENGTH_LONG).show();
+            return;
+        }
+        MediaTranscoder.Job job = newJob();
+        job.clips.add(clip(uri, 0, -1));
+        job.audio = false;       // the sound is left out
+        job.copyVideo = true;    // the picture is copied as it is when the file type allows it
+        askNameAndTranscode("_muted", job);
+    }
+
+    // ------------------------------------------------------------------ more editing: volume, fades, speed, join, extract
+
+    /** Buttons that make sense for the kind of file: audio files and video files get different ones. */
+    private void updateTypeButtons() {
+        boolean video = isVideoFile();
+        muteBtn.setVisibility(video ? View.VISIBLE : View.GONE);
+        extractBtn.setVisibility(video ? View.VISIBLE : View.GONE);
+        volumeBtn.setVisibility(View.VISIBLE);
+        fadeBtn.setVisibility(View.VISIBLE);
+        speedBtn.setVisibility(View.VISIBLE);
+        joinBtn.setVisibility(video ? View.GONE : View.VISIBLE);
+    }
+
+    /** The part between the markers (or the whole file when there are no markers). */
+    private AudioShrinker.Options rangeOptions() {
+        AudioShrinker.Options o = new AudioShrinker.Options();
+        if (startMs > 0) o.startUs = startMs * 1000L;
+        if (endMs >= 0) o.endUs = endMs * 1000L;
+        long d = duration();
+        if (d != UNKNOWN && d > 0) o.totalUs = d * 1000L;
+        return o;
+    }
+
+    private String markersNote() {
+        String n = (startMs >= 0 || endMs >= 0)
+                ? "Only the part between the markers is saved." : "The whole file is saved.";
+        if (isVideoFile() && (startMs >= 0 || endMs >= 0)) {
+            n += " In a video the cut starts at the nearest earlier key picture, so it can begin a moment before the marker.";
+        }
+        return n;
+    }
+
+    /** Video: the sound is changed and the picture is copied as it is (fast, no loss of quality). */
+    private void saveVideoWithSoundEffects(String suffix, final AudioShrinker.Options o) {
+        askNameAndRun(suffix, ".mp4", new OutStarter() {
+            @Override public void start(File out) {
+                runAudioShrink(out, 48000, 128000, false, false, o, true, new Runnable() {
+                    @Override public void run() {
+                        new AlertDialog.Builder(StudioEditorActivity.this)
+                                .setTitle("Could not create the video")
+                                .setMessage("Either this video has no sound, or its format cannot be saved this way on this "
+                                        + "phone (some formats, like WebM or MKV). "
+                                        + "Details are in the log file in the Documents folder.")
+                                .setPositiveButton("Close", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void saveSoundEffects(String suffix, AudioShrinker.Options o) {
+        if (isVideoFile()) saveVideoWithSoundEffects(suffix, o);
+        else saveAudioWithEffects(suffix, o);
+    }
+
+    private void saveAudioWithEffects(String suffix, final AudioShrinker.Options o) {
+        askNameAndRun(suffix, ".m4a", new OutStarter() {
+            @Override public void start(File out) {
+                runAudioShrink(out, 48000, 128000, false, false, o, new Runnable() {
+                    @Override public void run() {
+                        new AlertDialog.Builder(StudioEditorActivity.this)
+                                .setTitle("Could not create the file")
+                                .setMessage("This edit could not be done on this phone. Details are in the log file "
+                                        + "in the Documents folder.")
+                                .setPositiveButton("Close", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void doVolume() {
+        if (!checkReady()) return;
+        final String[] labels = {"Much quieter (25 percent)", "Quieter (50 percent)", "A little quieter (75 percent)",
+                "A little louder (125 percent)", "Louder (150 percent)", "Much louder (200 percent)",
+                "Very loud (300 percent)"};
+        final float[] gains = {0.25f, 0.5f, 0.75f, 1.25f, 1.5f, 2f, 3f};
+        new AlertDialog.Builder(this)
+                .setTitle("Volume")
+                .setMessage(markersNote() + " Loud sound is limited softly so it does not break up.")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        AudioShrinker.Options o = rangeOptions();
+                        o.gain = gains[which];
+                        saveSoundEffects("_volume", o);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void doFade() {
+        if (!checkReady()) return;
+        final String[] labels = {"Fade in, 1 second", "Fade in, 3 seconds", "Fade out, 1 second", "Fade out, 3 seconds",
+                "Fade in and fade out, 2 seconds", "Fade in and fade out, 5 seconds"};
+        final long[] fin = {1000, 3000, 0, 0, 2000, 5000};
+        final long[] fout = {0, 0, 1000, 3000, 2000, 5000};
+        new AlertDialog.Builder(this)
+                .setTitle("Fade")
+                .setMessage(markersNote())
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        AudioShrinker.Options o = rangeOptions();
+                        long length = (o.endUs >= 0 ? o.endUs : o.totalUs) - Math.max(0, o.startUs);
+                        if (fout[which] > 0 && length <= 0) {
+                            Toast.makeText(StudioEditorActivity.this,
+                                    "The length of this file is not known yet. Wait a moment and try again.",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        o.fadeInUs = fin[which] * 1000L;
+                        o.fadeOutUs = fout[which] * 1000L;
+                        saveSoundEffects("_fade", o);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void doExtractAudio() {
+        if (!checkReady()) return;
+        final String[] labels = {"Extract the sound as it is", "Extract and make it louder (150 percent)",
+                "Extract and make it much louder (250 percent)"};
+        final float[] gains = {1f, 1.5f, 2.5f};
+        new AlertDialog.Builder(this)
+                .setTitle("Extract the sound")
+                .setMessage("The sound of the video is saved as an audio file (.m4a). " + markersNote())
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        AudioShrinker.Options o = rangeOptions();
+                        o.gain = gains[which];
+                        saveAudioWithEffects("_audio", o);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void doSpeed() {
+        if (!checkReady()) return;
+        final String[] labels = {"Half speed (0.5x)", "Slower (0.75x)", "A little faster (1.25x)", "Faster (1.5x)",
+                "Double speed (2x)"};
+        final float[] speeds = {0.5f, 0.75f, 1.25f, 1.5f, 2f};
+        new AlertDialog.Builder(this)
+                .setTitle("Change speed")
+                .setMessage("The voice keeps its pitch. " + markersNote()
+                        + (isVideoFile() ? " The video is saved again, so it takes longer." : ""))
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        MediaTranscoder.Job job = newJob();
+                        job.speed = speeds[which];   // the pictures and the sound change together, the voice keeps its pitch
+                        if (startMs >= 0 || endMs >= 0) job.clips.add(clip(uri, startMs >= 0 ? startMs : 0, endMs));
+                        else job.clips.add(clip(uri, 0, -1));
+                        askNameAndTranscode("_speed", job);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static final int REQ_JOIN = 5501;
+
+    private void doJoin() {
+        if (!checkReady()) return;
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.setType("audio/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(Intent.createChooser(i, "Choose the audio files to add after this one"), REQ_JOIN);
+        } catch (Throwable t) {
+            Toast.makeText(this, "No app found to choose files", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_JOIN || resultCode != RESULT_OK || data == null) return;
+        final List<Uri> picked = new ArrayList<Uri>();
+        ClipData cd = data.getClipData();
+        if (cd != null) {
+            for (int i = 0; i < cd.getItemCount(); i++) picked.add(cd.getItemAt(i).getUri());
+        } else if (data.getData() != null) {
+            picked.add(data.getData());
+        }
+        if (picked.isEmpty()) return;
+        StringBuilder sb = new StringBuilder("The files will be joined in this order:\n1. " + fileName);
+        for (int i = 0; i < picked.size(); i++) sb.append("\n").append(i + 2).append(". ").append(displayName(picked.get(i)));
+        new AlertDialog.Builder(this)
+                .setTitle("Join " + (picked.size() + 1) + " audio files")
+                .setMessage(sb.toString())
+                .setPositiveButton("Join", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        MediaTranscoder.Job job = new MediaTranscoder.Job();
+                        job.video = false;
+                        job.audio = true;
+                        job.clips.add(clip(uri, 0, -1));
+                        for (Uri u : picked) job.clips.add(clip(u, 0, -1));
+                        askNameAndTranscode("_joined", job);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void doCompress() {
+        if (!checkReady()) return;
+        if (isVideoFile()) compressVideo(); else compressAudio();
+    }
+
+    private void compressAudio() {
+        final String[] labels = {
+                "Voice, very small (16 kHz, 24 kbps, mono)",
+                "Smallest (22 kHz, 40 kbps)",
+                "Small (32 kHz, 64 kbps)",
+                "Voice message (.ogg, Opus): smallest (12 kHz, 12 kbps, mono)",
+                "Voice message (.ogg, Opus): standard (16 kHz, 16 kbps, mono)",
+                "Voice message (.ogg, Opus): better quality (24 kHz, 32 kbps, mono)"};
+        final int[] rates = {16000, 22050, 32000, 12000, 16000, 24000};
+        final int[] bitrates = {24000, 40000, 64000, 12000, 16000, 32000};
+        new AlertDialog.Builder(this)
+                .setTitle("Reduce audio size")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        final int idx = which;
+                        if (idx >= 3) {
+                            compressAudioVoice(rates[idx], bitrates[idx]);
+                            return;
+                        }
+                        askNameAndRun("_small", new OutStarter() {
+                            @Override public void start(final File out) {
+                                runAudioShrink(out, rates[idx], bitrates[idx], idx == 0, false, new Runnable() {
+                                    @Override public void run() {
+                                        fallbackAudioShrink(rates[idx], bitrates[idx], out);
+                                    }
+                                });
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    /** Voice message: Opus audio in an OGG container, saved with the extension .ogg. */
+    private void compressAudioVoice(final int rate, final int bitrate) {
+        if (!AudioShrinker.opusSupported()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("Not available on this phone")
+                    .setMessage("The voice message format (Opus audio in an OGG file) needs Android 10 or newer "
+                            + "with a built-in Opus encoder. This phone (Android "
+                            + android.os.Build.VERSION.RELEASE + ") cannot create it. "
+                            + "The other options in this list still work.")
+                    .setPositiveButton("OK", null)
+                    .show();
+            return;
+        }
+        askNameAndRun("_voice", ".ogg", new OutStarter() {
+            @Override public void start(final File out) {
+                runAudioShrink(out, rate, bitrate, true, true, new Runnable() {
+                    @Override public void run() {
+                        new AlertDialog.Builder(StudioEditorActivity.this)
+                                .setTitle("Could not create the file")
+                                .setMessage("The voice message file (.ogg, Opus) could not be created from this "
+                                        + "audio on this phone. Details are in the log file in the Documents folder.")
+                                .setPositiveButton("Close", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    /** Second way (our own editor engine) when the first way cannot run on this phone. */
+    private void fallbackAudioShrink(int rate, int bitrate, File out) {
+        MediaTranscoder.Job job = new MediaTranscoder.Job();
+        job.video = false;
+        job.audio = true;
+        job.audioRate = rate;
+        job.audioBitrate = bitrate;
+        job.clips.add(clip(uri, 0, -1));
+        runTranscode(job, out);
+    }
+
+    private AtomicBoolean shrinkCancel;
+
+    private void runAudioShrink(final File out, final int rate, final int bitrate,
+                                final boolean mono, final boolean opus, final Runnable fallback) {
+        runAudioShrink(out, rate, bitrate, mono, opus, null, fallback);
+    }
+
+    private void runAudioShrink(final File out, final int rate, final int bitrate,
+                                final boolean mono, final boolean opus, final AudioShrinker.Options opts,
+                                final Runnable fallback) {
+        runAudioShrink(out, rate, bitrate, mono, opus, opts, false, fallback);
+    }
+
+    /** videoMode: the sound is changed and put under the original picture, which is copied as it is. */
+    private void runAudioShrink(final File out, final int rate, final int bitrate,
+                                final boolean mono, final boolean opus, final AudioShrinker.Options opts,
+                                final boolean videoMode, final Runnable fallback) {
+        if (player != null) player.pause();
+        previewEnd = -1;
+        exporting = true;
+        final long srcSize = sourceSize();
+        final AtomicBoolean cancel = new AtomicBoolean(false);
+        shrinkCancel = cancel;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);   // the screen stays on while saving
+        Logger.log("Media Studio audio shrink start: " + out.getAbsolutePath()
+                + " rate=" + rate + " bitrate=" + bitrate + (opus ? " (Opus in OGG)" : " (AAC)"));
+
+        progressDlg = new AlertDialog.Builder(this)
+                .setTitle("Please wait")
+                .setMessage("Processing, 0 percent done")
+                .setCancelable(false)
+                .setNegativeButton("Cancel", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        cancel.set(true);
+                        finishExport();
+                        Toast.makeText(StudioEditorActivity.this, "Cancelled", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .create();
+        progressDlg.show();
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                Throwable err = null;
+                try {
+                    AudioShrinker.Progress prog = new AudioShrinker.Progress() {
+                        @Override public void onProgress(final int p) {
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (progressDlg != null && !cancel.get()) {
+                                        progressDlg.setMessage("Processing, " + (videoMode ? p * 6 / 10 : p) + " percent done");
+                                    }
+                                }
+                            });
+                        }
+                    };
+                    if (videoMode && opts != null) {
+                        File tmpAudio = new File(getCacheDir(), "studio_audio_" + System.currentTimeMillis() + ".m4a");
+                        try {
+                            long aligned = VideoRemux.keyFrameBefore(StudioEditorActivity.this, uri, opts.startUs);
+                            AudioShrinker.Options o2 = new AudioShrinker.Options();
+                            o2.gain = opts.gain;
+                            o2.fadeInUs = opts.fadeInUs;
+                            o2.fadeOutUs = opts.fadeOutUs;
+                            o2.endUs = opts.endUs;
+                            o2.totalUs = opts.totalUs;
+                            o2.startUs = aligned > 0 ? aligned : -1;   // the sound starts with the key picture
+                            AudioShrinker.process(StudioEditorActivity.this, uri, tmpAudio, rate, bitrate, mono, o2,
+                                    cancel, prog);
+                            if (!cancel.get()) {
+                                VideoRemux.mux(StudioEditorActivity.this, uri, tmpAudio, out, aligned, opts.endUs, cancel,
+                                        new VideoRemux.Progress() {
+                                            @Override public void onProgress(final int p) {
+                                                runOnUiThread(new Runnable() {
+                                                    @Override public void run() {
+                                                        if (progressDlg != null && !cancel.get()) {
+                                                            progressDlg.setMessage("Processing, " + (60 + p * 4 / 10)
+                                                                    + " percent done");
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
+                            }
+                        } finally {
+                            tmpAudio.delete();
+                        }
+                    } else if (opts != null) {
+                        AudioShrinker.process(StudioEditorActivity.this, uri, out, rate, bitrate, mono, opts, cancel, prog);
+                    } else if (opus) {
+                        AudioShrinker.runOpus(StudioEditorActivity.this, uri, out, rate, bitrate, cancel, prog);
+                    } else {
+                        AudioShrinker.run(StudioEditorActivity.this, uri, out, rate, bitrate, mono, cancel, prog);
+                    }
+                } catch (Throwable e) {
+                    err = e;
+                }
+                final Throwable fe = err;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (cancel.get()) {
+                            out.delete();
+                            return;
+                        }
+                        if (fe == null) {
+                            finishExport();
+                            exportDone(out, srcSize);
+                        } else {
+                            Logger.log("Media Studio audio shrink failed" + (opus ? "" : ", using the older method"), fe);
+                            finishExport();
+                            out.delete();
+                            fallback.run();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void compressVideo() {
+        final String[] labels = {
+                "Smallest (360p, low quality)",
+                "Small (480p)",
+                "Medium (720p)"};
+        final int[] shortSide = {360, 480, 720};
+        final int[] bitrates = {600000, 1200000, 2500000};
+        new AlertDialog.Builder(this)
+                .setTitle("Reduce video size")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        // only made smaller, never bigger: the engine keeps a picture that is already small enough
+                        MediaTranscoder.Job job = new MediaTranscoder.Job();
+                        job.video = true;
+                        job.audio = true;
+                        job.maxShortSide = shortSide[which];
+                        job.videoBitrate = bitrates[which];
+                        job.clips.add(clip(uri, 0, -1));
+                        askNameAndTranscode("_small", job);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    // ------------------------------------------------------------------ saving
+
+    private String baseName() {
+        String n = fileName;
+        int i = n.lastIndexOf('.');
+        if (i > 0) n = n.substring(0, i);
+        return n.replaceAll("[\\\\/:*?\"<>|]", "_");
+    }
+
+    /** Asks for the name of the NEW file, then runs the edit. The original file is never touched. */
+    private void askNameAndTranscode(String suffix, final MediaTranscoder.Job job) {
+        askNameAndRun(suffix, new OutStarter() {
+            @Override public void start(File out) {
+                runTranscode(job, out);
+            }
+        });
+    }
+
+    private interface OutStarter {
+        void start(File out);
+    }
+
+    private void askNameAndRun(String suffix, final OutStarter starter) {
+        askNameAndRun(suffix, isVideoFile() ? ".mp4" : ".m4a", starter);
+    }
+
+    private void askNameAndRun(String suffix, final String ext, final OutStarter starter) {
+        final EditText et = new EditText(this);
+        et.setText(baseName() + suffix);
+        et.setContentDescription("Name of the new file");
+        et.setSelectAllOnFocus(true);
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("Save as a new file")
+                .setMessage("Name of the new file (" + ext + " is added automatically). "
+                        + "Your original file stays untouched.")
+                .setView(et)
+                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        String name = et.getText().toString().trim().replaceAll("[\\\\/:*?\"<>|]", "_");
+                        if (name.length() == 0) name = baseName() + "_edited";
+                        File dir = new File(Util.internalRoot(), "Media Studio");
+                        if (!dir.exists()) dir.mkdirs();
+                        File out = Util.uniqueFile(dir, name + ext);
+                        starter.start(out);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        dlg.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        dlg.show();
+    }
+
+    /** Runs an edit with our own editor engine in the background, with a progress window that can be cancelled. */
+    private void runTranscode(final MediaTranscoder.Job job, final File out) {
+        if (player != null) player.pause();
+        previewEnd = -1;
+        exporting = true;
+        final AtomicBoolean cancel = new AtomicBoolean(false);
+        shrinkCancel = cancel;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);   // the screen stays on while saving
+        final long srcSize = sourceSize();
+        Logger.log("Media Studio export start: " + out.getAbsolutePath());
+
+        progressDlg = new AlertDialog.Builder(this)
+                .setTitle("Please wait")
+                .setMessage("Processing, 0 percent done")
+                .setCancelable(false)
+                .setNegativeButton("Cancel", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        cancel.set(true);
+                        finishExport();
+                        Toast.makeText(StudioEditorActivity.this, "Cancelled", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .create();
+        progressDlg.show();
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                Throwable err = null;
+                try {
+                    MediaTranscoder.run(StudioEditorActivity.this, job, out, cancel, new MediaTranscoder.Progress() {
+                        @Override public void onProgress(final int p) {
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (progressDlg != null && !cancel.get()) {
+                                        progressDlg.setMessage("Processing, " + p + " percent done");
+                                    }
+                                }
+                            });
+                        }
+                    });
+                } catch (Throwable e) {
+                    err = e;
+                }
+                final Throwable fe = err;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (cancel.get()) {
+                            out.delete();
+                            return;
+                        }
+                        if (isFinishing()) {
+                            if (fe != null) out.delete();
+                            return;
+                        }
+                        finishExport();
+                        if (fe == null) {
+                            exportDone(out, srcSize);
+                        } else {
+                            out.delete();
+                            Logger.log("Media Studio export error", fe);
+                            new AlertDialog.Builder(StudioEditorActivity.this)
+                                    .setTitle("Could not save")
+                                    .setMessage("This edit failed: " + fe.getMessage()
+                                            + ". Details are in the log file in the Documents folder.")
+                                    .setPositiveButton("Close", null)
+                                    .show();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void finishExport() {
+        exporting = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        try {
+            if (progressDlg != null) progressDlg.dismiss();
+        } catch (Throwable ignored) {
+        }
+        progressDlg = null;
+    }
+
+    private long sourceSize() {
+        try {
+            if ("file".equals(uri.getScheme())) return new File(uri.getPath()).length();
+            Cursor c = getContentResolver().query(uri, null, null, null, null);
+            if (c != null) {
+                try {
+                    int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                    if (idx >= 0 && c.moveToFirst()) return c.getLong(idx);
+                } finally {
+                    c.close();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private void exportDone(final File out, long srcSize) {
+        Util.changeStamp = System.currentTimeMillis();
+        try {
+            MediaScannerConnection.scanFile(this, new String[]{out.getAbsolutePath()}, null, null);
+        } catch (Throwable ignored) {
+        }
+        String msg = "Saved as a new file:\n" + out.getName() + "\nFolder: Media Studio\nSize: "
+                + Util.humanSize(out.length());
+        if (srcSize > 0) msg += "\nOriginal size: " + Util.humanSize(srcSize);
+        Logger.log("Media Studio export done: " + out.getAbsolutePath() + " " + out.length());
+        new AlertDialog.Builder(this)
+                .setTitle("Done")
+                .setMessage(msg)
+                .setPositiveButton("Open the new file", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        Intent i = new Intent(StudioEditorActivity.this, StudioEditorActivity.class);
+                        i.putExtra("path", out.getAbsolutePath());
+                        startActivity(i);
+                        finish();
+                    }
+                })
+                .setNeutralButton("Share", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        Util.share(StudioEditorActivity.this, out);
+                    }
+                })
+                .setNegativeButton("Close", null)
+                .show();
+    }
+
+    // ------------------------------------------------------------------ lifecycle
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        handler.post(ticker);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (!exporting && player != null) player.pause();
+        handler.removeCallbacks(ticker);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (shrinkCancel != null) shrinkCancel.set(true);
+        handler.removeCallbacks(ticker);
+        if (player != null) {
+            player.release();
+            player = null;
+        }
+        super.onDestroy();
+    }
+}
