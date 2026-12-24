@@ -1,0 +1,701 @@
+package com.wajeeh.filemanager;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.os.Bundle;
+import android.view.Menu;
+import android.view.MenuItem;
+import android.view.View;
+import android.widget.Button;
+import android.widget.Toast;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.TextView;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+
+/** Audio / Video / Images / Documents / Reading Files: listed folder-wise straight from the system file database, no searching. */
+public class CategoryActivity extends Activity implements RowAdapter.Listener {
+
+    private String type;
+    private TextView status;
+    private ListView lv;
+    private RowAdapter adapter;
+
+    private Map<String, List<File>> groups = new TreeMap<String, List<File>>();
+    private final List<String> folderKeys = new ArrayList<String>();
+    private final List<File> shownFiles = new ArrayList<File>();
+    private String openFolder = null;
+    private boolean scanning = true;
+    private volatile boolean hiddenOn = false; // "Show Hidden Files" on the folder list of this section (default off)
+    private final Set<String> hiddenDirs = new HashSet<String>();   // ticked inside these folders
+    private List<File> searchResults = null;   // null when not searching
+    private String searchQuery = "";
+    private int sortMode = 0;                  // 0 name, 1 date, 2 size, 3 type
+    private final Runnable rescan = new Runnable() {
+        @Override public void run() { startScan(); }
+    };
+    private long seenStamp = 0;                // detects files saved by the image editor
+
+    // Images: select pictures and view them as a slideshow
+    private LinearLayout selBar;
+    private Button selAllBtn, selClearBtn, slideBtn;
+    private boolean selectMode = false;
+    private final Set<String> selected = new HashSet<String>();
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        type = getIntent().getStringExtra("type");
+        if (type == null) type = "docs";
+        setTitle(type.equals("audio") ? "Audio" : type.equals("video") ? "Video"
+                : type.equals("images") ? "Images" : type.equals("reading") ? "Reading Files" : "Documents");
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        status = new TextView(this);
+        status.setTextSize(16);
+        int pad = (int) (12 * getResources().getDisplayMetrics().density);
+        status.setPadding(pad, pad, pad, pad);
+        root.addView(status, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        buildSelectionBar(root);
+
+        lv = new ListView(this);
+        adapter = new RowAdapter(this, this);
+        lv.setAdapter(adapter);
+        adapter.setLongListener(new RowAdapter.LongListener() {
+            @Override public boolean onLongPress(int pos) {
+                // Images folder: long press selects the picture and starts selecting
+                if (!imagesFolderOpen() || selectMode || searchResults != null) return false;
+                if (pos < 0 || pos >= shownFiles.size()) return false;
+                selectMode = true;
+                selected.clear();
+                selected.add(shownFiles.get(pos).getAbsolutePath());
+                refreshRows();
+                lv.setSelection(pos);
+                announce("Selection started. 1 selected. Tap more pictures to select them, "
+                        + "or use Select all pictures in this folder");
+                return true;
+            }
+        });
+        root.addView(lv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        setContentView(root);
+
+        startScan();
+    }
+
+    @Override
+    public void onOpen(int pos) {
+        if (scanning) return;
+        if (searchResults == null && openFolder == null) {
+            if (selectMode) {
+                toggleSelected(pos);
+                return;
+            }
+            if (pos >= 0 && pos < folderKeys.size()) showFiles(folderKeys.get(pos));
+        } else {
+            if (selectMode) {
+                toggleSelected(pos);
+                return;
+            }
+            if (pos >= 0 && pos < shownFiles.size()) Util.openFile(this, shownFiles.get(pos));
+        }
+    }
+
+    @Override
+    public void onMore(int pos) {
+        if (scanning || (openFolder == null && searchResults == null)) return;
+        if (selectMode) { toggleSelected(pos); return; }
+        if (pos < 0 || pos >= shownFiles.size()) return;
+        ItemActions.showMore(this, shownFiles.get(pos), rescan);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (Util.changeStamp != seenStamp && !scanning) {
+            startScan();
+        }
+    }
+
+    /** Images and Reading Files: files lying directly in the storage root are shown as their own group. */
+    private boolean looseGroupType() {
+        return type.equals("images") || type.equals("reading");
+    }
+
+    private String folderName(String key) {
+        if (key.length() == 0) return "Files without a folder";
+        return new File(key).getName();
+    }
+
+    /** Loads the list from Android's file database (no folder search) and shows the folders. */
+    private void startScan() {
+        scanning = true;
+        seenStamp = Util.changeStamp;
+        final String keep = openFolder;
+        final boolean hidden = hiddenOn;
+        status.setText("Loading list...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                Map<String, List<File>> loaded = new TreeMap<String, List<File>>();
+                try {
+                    loaded = MediaIndex.load(CategoryActivity.this, type, hidden);
+                    if (hidden) MediaIndex.addHidden(CategoryActivity.this, type, loaded);
+                } catch (Throwable t) {
+                    Logger.log("List error (" + type + ")", t);
+                }
+                final Map<String, List<File>> g = loaded;
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        groups = g;
+                        scanning = false;
+                        searchResults = null;
+                        if (keep != null && (groups.containsKey(keep) || hiddenDirs.contains(keep))) {
+                            showFiles(keep);
+                        } else {
+                            showFolders();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void showFolders() {
+        selectMode = false;
+        selected.clear();
+        searchResults = null;
+        selBar.setVisibility(View.GONE);
+        openFolder = null;
+        folderKeys.clear();
+        shownFiles.clear();
+        folderKeys.addAll(groups.keySet());
+        if (sortMode == 1 || sortMode == 2) {
+            final Map<String, Long> value = new java.util.HashMap<String, Long>();
+            for (String k : folderKeys) {
+                long v = 0;
+                for (File f : groups.get(k)) v = sortMode == 1 ? Math.max(v, f.lastModified()) : v + f.length();
+                value.put(k, v);
+            }
+            Collections.sort(folderKeys, new Comparator<String>() {
+                @Override public int compare(String a, String b) { return value.get(b).compareTo(value.get(a)); }
+            });
+        }
+        renderFolders();
+        invalidateOptionsMenu();
+        lv.setSelection(0);
+    }
+
+    private void renderFolders() {
+        adapter.clear();
+        int total = 0;
+        for (String key : folderKeys) {
+            int n = groups.get(key).size();
+            total += n;
+            String name = folderName(key);
+            String label = key.length() == 0
+                    ? name + " (directly in storage, not inside any folder), " + n + (n == 1 ? " file" : " files")
+                    : "Folder: " + name + ", " + n + (n == 1 ? " file" : " files");
+            adapter.add(label, name, false, selectMode ? (selected.contains(key) ? 2 : 1) : 0);
+        }
+        if (folderKeys.isEmpty()) {
+            adapter.add("No files found", "", false);
+            status.setText("Nothing found");
+        } else if (selectMode) {
+            status.setText(selected.size() + " of " + folderKeys.size() + " folders selected");
+        } else {
+            status.setText(folderKeys.size() + " folders, " + total + " files in total");
+        }
+        adapter.notifyDataSetChanged();
+    }
+
+    /** The files of one folder. Hidden (dot) files only when Show Hidden Files is ticked in that folder. */
+    private List<File> filesOf(String key) {
+        boolean show = hiddenDirs.contains(key);
+        List<File> list = new ArrayList<File>();
+        List<File> group = groups.get(key);
+        if (group != null) {
+            for (File f : group) if (show || !f.getName().startsWith(".")) list.add(f);
+        }
+        if (show) {
+            List<File> dirs = new ArrayList<File>();
+            if (key.length() > 0) {
+                dirs.add(new File(key));
+            } else {
+                dirs.add(Util.internalRoot());
+                File sd = Util.sdCardRoot(this);
+                if (sd != null) dirs.add(sd);
+            }
+            for (File d : dirs) {
+                for (File f : MediaIndex.hiddenIn(d, type)) if (!list.contains(f)) list.add(f);
+            }
+        }
+        return list;
+    }
+
+    private void sortFiles(List<File> list) {
+        Collections.sort(list, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                int c = 0;
+                if (sortMode == 1) c = Long.valueOf(b.lastModified()).compareTo(a.lastModified());
+                else if (sortMode == 2) c = Long.valueOf(b.length()).compareTo(a.length());
+                else if (sortMode == 3) c = Util.ext(a.getName()).compareTo(Util.ext(b.getName()));
+                return c != 0 ? c : a.getName().compareToIgnoreCase(b.getName());
+            }
+        });
+    }
+
+    private void showFiles(String key) {
+        selectMode = false;
+        selected.clear();
+        searchResults = null;
+        openFolder = key;
+        List<File> list = filesOf(key);
+        sortFiles(list);
+        showList(list, folderName(key) + ": " + list.size() + " files");
+    }
+
+    private void showList(List<File> list, String title) {
+        shownFiles.clear();
+        shownFiles.addAll(list);
+        adapter.clear();
+        for (File f : shownFiles) {
+            adapter.add(f.getName() + ", " + Util.humanSize(f.length()), f.getName(), true);
+            if (!rowsHaveMoreButton()) adapter.hideMoreButtonOfLastRow();
+        }
+        if (shownFiles.isEmpty()) adapter.add("No files found", "", false);
+        status.setText(title);
+        adapter.notifyDataSetChanged();
+        lv.setSelection(0);
+        updateSelectionBar();
+        invalidateOptionsMenu();
+    }
+
+    /** Audio, Video and Documents rows have no "More" button (long press still opens the menu). */
+    private boolean rowsHaveMoreButton() {
+        return !(type.equals("audio") || type.equals("video") || type.equals("docs"));
+    }
+
+    // ------------------------------------------------------------------ Images: select + slideshow
+
+    private void buildSelectionBar(LinearLayout root) {
+        selBar = new LinearLayout(this);
+        selBar.setOrientation(LinearLayout.VERTICAL);
+        selBar.setVisibility(View.GONE);
+
+        selAllBtn = barButton("Select all pictures in this folder");
+        selClearBtn = barButton("Cancel selection");
+        slideBtn = barButton("Start slideshow");
+        selBar.addView(selAllBtn);
+        selBar.addView(selClearBtn);
+        selBar.addView(slideBtn);
+        root.addView(selBar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        selAllBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                selectMode = true;
+                selected.clear();
+                for (File f : shownFiles) selected.add(f.getAbsolutePath());
+                refreshRows();
+                announce("All " + shownFiles.size() + " pictures of this folder are selected");
+            }
+        });
+        selClearBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                selectMode = false;
+                selected.clear();
+                refreshRows();
+                announce("Selection cancelled");
+            }
+        });
+        slideBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { startSlideshow(); }
+        });
+    }
+
+    private Button barButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(16);
+        return b;
+    }
+
+    private void announce(String text) {
+        try {
+            status.announceForAccessibility(text);
+        } catch (Throwable ignored) {
+        }
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean imagesFolderOpen() {
+        return type.equals("images") && openFolder != null && !scanning;
+    }
+
+    /** Shows the selection buttons only inside an Images folder; shows what is possible right now. */
+    private void updateSelectionBar() {
+        invalidateOptionsMenu();
+        if (!imagesFolderOpen() || !selectMode) {
+            selBar.setVisibility(View.GONE);
+            return;
+        }
+        selBar.setVisibility(View.VISIBLE);
+        slideBtn.setText("Start slideshow (" + selected.size() + " selected)");
+        slideBtn.setContentDescription("Start slideshow of the " + selected.size() + " selected pictures");
+        if (selectMode) {
+            status.setText(selected.size() + " of " + shownFiles.size() + " pictures selected");
+        }
+    }
+
+    private boolean folderList() {
+        return openFolder == null && searchResults == null;
+    }
+
+    private void toggleSelected(int pos) {
+        if (pos < 0 || pos >= (folderList() ? folderKeys.size() : shownFiles.size())) return;
+        String p = folderList() ? folderKeys.get(pos) : shownFiles.get(pos).getAbsolutePath();
+        boolean now;
+        if (selected.contains(p)) {
+            selected.remove(p);
+            now = false;
+        } else {
+            selected.add(p);
+            now = true;
+        }
+        int first = lv.getFirstVisiblePosition();
+        refreshRows();
+        lv.setSelection(first);
+        try {
+            status.announceForAccessibility((now ? "Selected. " : "Not selected. ")
+                    + selected.size() + " selected");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Rebuilds the picture rows so they show Selected / Not selected while selecting. */
+    private void refreshRows() {
+        if (folderList()) {
+            int at = lv.getFirstVisiblePosition();
+            renderFolders();
+            lv.setSelection(at);
+            invalidateOptionsMenu();
+            return;
+        }
+        int first = lv.getFirstVisiblePosition();
+        adapter.clear();
+        for (File f : shownFiles) {
+            String base = f.getName() + ", " + Util.humanSize(f.length());
+            if (selectMode) {
+                boolean on = selected.contains(f.getAbsolutePath());
+                adapter.add((on ? "Selected, " : "Not selected, ") + base, f.getName(), false);
+            } else {
+                adapter.add(base, f.getName(), true);
+                if (!rowsHaveMoreButton()) adapter.hideMoreButtonOfLastRow();
+            }
+        }
+        adapter.notifyDataSetChanged();
+        lv.setSelection(first);
+        if (!selectMode) status.setText(listTitle());
+        else status.setText(selected.size() + " of " + shownFiles.size() + " selected");
+        updateSelectionBar();
+    }
+
+    private void startSlideshow() {
+        List<String> chosen = new ArrayList<String>();
+        for (File f : shownFiles) {
+            if (selected.contains(f.getAbsolutePath())) chosen.add(f.getAbsolutePath());
+        }
+        if (chosen.isEmpty()) {
+            Toast.makeText(this, "First select pictures, or use Select all pictures in this folder",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent i = new Intent(this, SlideshowActivity.class);
+        i.putExtra("paths", chosen.toArray(new String[0]));
+        i.putExtra("index", 0);
+        startActivity(i);
+    }
+
+    // ------------------------------------------------------------------ More options (same as Internal Storage)
+
+    private static final int M_PASTE = 1, M_NEW_FOLDER = 2, M_NEW_FILE = 3, M_SORT = 4, M_PROPS = 5,
+            M_REFRESH = 6, M_SEARCH = 7, M_SELECT = 8, M_ALL = 9, M_NONE = 10, M_COPY = 11, M_CUT = 12,
+            M_DELETE = 13, M_ZIP = 14, M_SHARE = 15, M_CANCEL = 16, M_RENAME = 17, M_EXTRACT = 18,
+            M_OPEN_WITH = 19, M_EDIT = 20, M_PATH = 21, M_SEL_PROPS = 22;
+
+    private String listTitle() {
+        if (searchResults != null) return "Search: " + searchQuery + ", " + shownFiles.size() + " found";
+        return folderName(openFolder) + ": " + shownFiles.size() + " files";
+    }
+
+    /** The real folder on screen, or null on the folder list and in search results. */
+    private File currentDir() {
+        if (searchResults != null || openFolder == null) return null;
+        return openFolder.length() == 0 ? Util.internalRoot() : new File(openFolder);
+    }
+
+    private boolean hiddenHere() {
+        return openFolder == null ? hiddenOn : hiddenDirs.contains(openFolder);
+    }
+
+    private void item(Menu menu, int id, String title) {
+        menu.add(Menu.NONE, id, Menu.NONE, title).setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER);
+    }
+
+    private void barItem(Menu menu, int id, String title) {
+        menu.add(Menu.NONE, id, Menu.NONE, title)
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS | MenuItem.SHOW_AS_ACTION_WITH_TEXT);
+    }
+
+    @Override
+    public boolean onCreateOptionsMenu(Menu menu) {
+        return true;
+    }
+
+    @Override
+    public boolean onPrepareOptionsMenu(Menu menu) {
+        menu.clear();   // built again every time, for what is on screen now
+        if (!selectMode) {
+            File dir = currentDir();
+            boolean browsing = searchResults == null;
+            item(menu, M_SELECT, "Select multiple");
+            if (browsing) {
+                item(menu, M_SEARCH, "Search here");
+                item(menu, M_PASTE, dir == null ? "Paste here (open a folder first)"
+                        : FileOps.hasClip() ? "Paste here: " + FileOps.clipName() : "Paste here (nothing copied)");
+                item(menu, M_NEW_FOLDER, dir == null ? "New folder (open a folder first)" : "New folder");
+                item(menu, M_NEW_FILE, dir == null ? "New text file (open a folder first)" : "New text file");
+                menu.findItem(M_PASTE).setEnabled(dir != null && FileOps.hasClip());
+                menu.findItem(M_NEW_FOLDER).setEnabled(dir != null);
+                menu.findItem(M_NEW_FILE).setEnabled(dir != null);
+                item(menu, M_SORT, "Sort by");
+                item(menu, M_PROPS, dir == null ? "Properties of this folder (open a folder first)"
+                        : "Properties of this folder");
+                menu.findItem(M_PROPS).setEnabled(dir != null);
+            }
+            item(menu, M_REFRESH, "Refresh");
+            if (browsing) HiddenOption.addTo(menu, hiddenHere(), true);
+            return true;
+        }
+        List<File> sel = selectedFiles();
+        boolean oneFile = !folderList() && sel.size() == 1;
+        boolean oneFolder = folderList() && selected.size() == 1 && selected.iterator().next().length() > 0;
+        barItem(menu, M_DELETE, "Delete");
+        barItem(menu, M_CUT, "Cut");
+        barItem(menu, M_CANCEL, "Cancel");
+        barItem(menu, M_ALL, "Select all");
+        item(menu, M_NONE, "Select none");
+        item(menu, M_COPY, "Copy");
+        item(menu, M_SHARE, "Share");
+        item(menu, M_ZIP, "Create ZIP File");
+        if (oneFile) {
+            File f = sel.get(0);
+            if (ArchiveUtil.isArchive(f)) item(menu, M_EXTRACT, "Extract");
+            item(menu, M_RENAME, "Rename / change extension");
+            item(menu, M_OPEN_WITH, "Open with another app");
+            if (Util.canEdit(f)) item(menu, M_EDIT, "Edit text (inside File Manager)");
+        }
+        if (oneFile || oneFolder) item(menu, M_PATH, "Copy path");
+        item(menu, M_SEL_PROPS, "Properties");
+        return true;
+    }
+
+    /** What the actions work on. Selected folders give only the files of this section inside them. */
+    private List<File> selectedFiles() {
+        List<File> l = new ArrayList<File>();
+        if (folderList()) {
+            for (String k : folderKeys) if (selected.contains(k)) l.addAll(filesOf(k));
+        } else {
+            for (File f : shownFiles) if (selected.contains(f.getAbsolutePath())) l.add(f);
+        }
+        return l;
+    }
+
+    private void endSelect() {
+        selectMode = false;
+        selected.clear();
+        refreshRows();
+    }
+
+    private void afterChange() {
+        selectMode = false;
+        selected.clear();
+        startScan();
+    }
+
+    @Override
+    public boolean onOptionsItemSelected(MenuItem item) {
+        final int id = item.getItemId();
+        if (scanning) {
+            Toast.makeText(this, "Please wait until the list is loaded", Toast.LENGTH_SHORT).show();
+            return true;
+        }
+        if (id == HiddenOption.MENU_ID) {
+            boolean now = !hiddenHere();
+            String where = openFolder == null ? "section" : "folder";
+            Logger.log("Hidden files " + (now ? "shown" : "hidden") + " in " + where + " " + type);
+            Toast.makeText(this, now ? "Hidden files and folders are shown in this " + where
+                    : "Hidden files and folders are hidden again", Toast.LENGTH_SHORT).show();
+            if (openFolder == null) {
+                hiddenOn = now;
+                startScan();
+            } else {
+                if (now) hiddenDirs.add(openFolder);
+                else hiddenDirs.remove(openFolder);
+                showFiles(openFolder);
+            }
+            return true;
+        }
+        final File dir = currentDir();
+        if (id == M_SELECT) {
+            selectMode = true;
+            selected.clear();
+            refreshRows();
+            announce("Tap items to select or unselect them. Delete and Cut are at the top. More options has the rest.");
+        } else if (id == M_SEARCH) {
+            search();
+        } else if (id == M_PASTE && dir != null) {
+            FileOps.paste(this, dir, rescan);
+        } else if (id == M_NEW_FOLDER && dir != null) {
+            FileOps.newFolder(this, dir, rescan);
+        } else if (id == M_NEW_FILE && dir != null) {
+            FileOps.newFile(this, dir, rescan);
+        } else if (id == M_PROPS && dir != null) {
+            FileOps.properties(this, dir);
+        } else if (id == M_SORT) {
+            FileOps.chooseSort(this, sortMode, new FileOps.SortChosen() {
+                @Override public void chosen(int mode) {
+                    sortMode = mode;
+                    if (openFolder == null) showFolders();
+                    else showFiles(openFolder);
+                }
+            });
+        } else if (id == M_REFRESH) {
+            startScan();
+        } else if (id == M_CANCEL) {
+            endSelect();
+            announce("Selecting cancelled");
+        } else if (id == M_ALL || id == M_NONE) {
+            selected.clear();
+            if (id == M_ALL) {
+                if (folderList()) selected.addAll(folderKeys);
+                else for (File f : shownFiles) selected.add(f.getAbsolutePath());
+            }
+            refreshRows();
+            announce(selected.size() + " selected");
+        } else {
+            selectionAction(id);
+        }
+        return true;
+    }
+
+    private void selectionAction(int id) {
+        if (selected.isEmpty()) {
+            Toast.makeText(this, "Nothing is selected", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        List<File> l = selectedFiles();
+        boolean folder = folderList() && selected.size() == 1 && selected.iterator().next().length() > 0;
+        if (folder && id == M_PATH) {
+            FileOps.copyPath(this, new File(selected.iterator().next()));
+            return;
+        }
+        if (folder && id == M_SEL_PROPS) {
+            FileOps.properties(this, new File(selected.iterator().next()));
+            return;
+        }
+        if (l.isEmpty()) return;
+        final File f = l.get(0);
+        final Runnable done = new Runnable() {
+            @Override public void run() { afterChange(); }
+        };
+        if (id == M_DELETE) {
+            FileOps.deleteMany(this, l, done);
+        } else if (id == M_COPY || id == M_CUT) {
+            FileOps.setClipMany(this, l, id == M_CUT);
+            endSelect();
+        } else if (id == M_SHARE) {
+            FileOps.shareMany(this, l);
+        } else if (id == M_ZIP) {
+            File parent = f.getParentFile();
+            FileOps.compressMany(this, l, parent, done);
+        } else if (id == M_SEL_PROPS) {
+            if (l.size() == 1) FileOps.properties(this, f);
+            else {
+                long size = 0;
+                for (File x : l) size += x.length();
+                new android.app.AlertDialog.Builder(this)
+                        .setTitle("Properties")
+                        .setMessage("Selected files: " + l.size() + "\nTotal size: " + Util.humanSize(size)
+                                + " (" + size + " bytes)")
+                        .setPositiveButton("Close", null)
+                        .show();
+            }
+        } else if (id == M_PATH) {
+            FileOps.copyPath(this, f);
+        } else if (id == M_RENAME) {
+            ItemActions.showRename(this, f, done);
+        } else if (id == M_EXTRACT) {
+            FileOps.archiveChoice(this, f, f.getParentFile(), new FileOps.ExtractDone() {
+                @Override public void done(File outDir) { afterChange(); }
+            });
+        } else if (id == M_OPEN_WITH) {
+            Util.openExternal(this, f);
+        } else if (id == M_EDIT) {
+            Util.openEditor(this, f);
+        }
+    }
+
+    /** Searches by name in the folder on screen, or in the whole section from the folder list. */
+    private void search() {
+        FileOps.prompt(this, "Search here", "Part of the file name", "", false, new FileOps.Input() {
+            @Override public void ok(String text) {
+                String q = text.trim().toLowerCase(java.util.Locale.ROOT);
+                if (q.length() == 0) return;
+                List<File> found = new ArrayList<File>();
+                List<String> where = openFolder == null ? folderKeys : Collections.singletonList(openFolder);
+                for (String k : where) {
+                    for (File f : filesOf(k)) {
+                        if (f.getName().toLowerCase(java.util.Locale.ROOT).contains(q)) found.add(f);
+                    }
+                }
+                sortFiles(found);
+                searchResults = found;
+                searchQuery = text.trim();
+                showList(found, "Search: " + searchQuery + ", " + found.size() + " found");
+            }
+        }, null);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (selectMode) {
+            endSelect();
+            return;
+        }
+        if (searchResults != null) {
+            if (openFolder != null) showFiles(openFolder);
+            else showFolders();
+        } else if (openFolder != null) {
+            showFolders();
+        } else {
+            finish();
+        }
+    }
+}
