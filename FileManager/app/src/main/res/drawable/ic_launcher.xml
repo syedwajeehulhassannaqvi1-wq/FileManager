@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Our own icon: a rounded tile with a list of three files. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#00897B"
+        android:pathData="M7,2H17C20,2 22,4 22,7V17C22,20 20,22 17,22H7C4,22 2,20 2,17V7C2,4 4,2 7,2Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M5.5,6.5H8.5V9.5H5.5ZM10.5,7.2H18.5V8.8H10.5Z" />
+    <path
+        android:fillColor="#B2DFDB"
+        android:pathData="M5.5,10.5H8.5V13.5H5.5ZM10.5,11.2H16.5V12.8H10.5Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M5.5,14.5H8.5V17.5H5.5ZM10.5,15.2H17.5V16.8H10.5Z" />
+</vector>
