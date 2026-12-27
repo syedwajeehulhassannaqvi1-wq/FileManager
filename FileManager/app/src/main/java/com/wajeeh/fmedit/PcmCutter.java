@@ -44,6 +44,17 @@ public final class PcmCutter {
         return part >= parts.size();
     }
 
+    /**
+     * {first, end} frame of a decoded block that lies inside startUs to endUs (endUs < 0 = no end). Both cut
+     * points and the block's own place are rounded to the nearest frame, so parts never gain or lose one.
+     */
+    public static int[] window(long ptsUs, long startUs, long endUs, int rate, int frames) {
+        long at = Math.floorDiv(ptsUs * rate + 500000L, 1000000L);
+        long from = startUs > 0 ? (startUs * rate + 500000L) / 1000000L - at : 0;
+        long to = endUs >= 0 ? (endUs * rate + 500000L) / 1000000L - at : frames;
+        return new int[]{(int) Math.max(0, Math.min(frames, from)), (int) Math.max(0, Math.min(frames, to))};
+    }
+
     /** The 44 bytes at the start of a 16-bit PCM WAV file. */
     public static byte[] wavHeader(int rate, int channels, long dataBytes) {
         java.nio.ByteBuffer h = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN);

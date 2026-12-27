@@ -81,6 +81,7 @@ public class AutoTrimActivity extends Activity {
     private ListView list;
     private Button sendBtn, captionBtn, restartBtn, appBtn, changeBtn;
     private Spinner sizeSpinner;
+    private android.widget.CheckBox exactBox;
     private ArrayAdapter<String> adapter;
 
     private AlertDialog question;
@@ -207,7 +208,17 @@ public class AutoTrimActivity extends Activity {
             unitBoxes[u] = e;
         }
         calculation = text(box, "", 16);
-        text(box, "WAV sound and videos that are saved again are cut at the exact time. Copied MP3, M4A and similar "
+        {
+            exactBox = new android.widget.CheckBox(this);
+            Tap.box(exactBox);
+            exactBox.setText(video
+                    ? "Exact length. The video is saved again, which takes longer"
+                    : "Exact length. Parts are saved as WAV, which makes bigger files");
+            exactBox.setTextSize(16);
+            exactBox.setChecked(prefs.getBoolean(video ? "exactVideo" : "exact", true));
+            box.addView(exactBox, new LinearLayout.LayoutParams(-1, -2));
+        }
+        text(box, "WAV sound and videos that are saved again are cut at the exact time. With Exact length off, copied MP3, M4A and similar "
                 + "sound is cut between two sound frames, a few hundredths of a second at most from the exact time.", 14);
         okBtn = button(box, "OK", new View.OnClickListener() {
             @Override public void onClick(View v) { ok(); }
@@ -429,6 +440,7 @@ public class AutoTrimActivity extends Activity {
             e.putBoolean("unit" + u, chosen[u]);
             e.putString("value" + u, unitBoxes[u].getText().toString().trim());
         }
+        if (exactBox != null) e.putBoolean(video ? "exactVideo" : "exact", exactBox.isChecked());
         e.apply();
         android.view.inputmethod.InputMethodManager keys =
                 (android.view.inputmethod.InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -472,6 +484,13 @@ public class AutoTrimActivity extends Activity {
 
     private void startSplit(final long partUs) {
         DetailLog.add(DetailLog.TRIM, "Auto Trim started: " + name + ", parts of " + SplitPlan.words(partUs));
+        long[] values = new long[3];
+        for (int u = 0; u < 3; u++) {
+            if (chosen[u]) values[u] = SplitPlan.unitValue(u, unitBoxes[u].getText().toString());
+        }
+        DetailLog.add(DetailLog.TRIM, "Auto Trim time selection (" + (video ? "video" : "audio") + "): "
+                + SplitPlan.selection(chosen, values) + ". Requested length of each part: "
+                + SplitPlan.breakdown(partUs));
         int dot = name.lastIndexOf('.');
         String b = (dot > 0 ? name.substring(0, dot) : name).replaceAll("[\\\\/:*?\"<>|]", "_");
         if (b.length() > 60) b = b.substring(0, 60);
@@ -509,6 +528,7 @@ public class AutoTrimActivity extends Activity {
                 try {
                     MediaSplitter splitter = new MediaSplitter(getApplicationContext(), source, temp, base, stop,
                             partUs, progressFor(stop));
+                    splitter.exact = exactBox != null && exactBox.isChecked();
                     splitter.split(video);
                     told = splitter.note;
                     if (stop.get()) throw new InterruptedException();
@@ -523,7 +543,10 @@ public class AutoTrimActivity extends Activity {
                 final String note = told;
                 if (stop.get()) DetailLog.cancelled(DetailLog.TRIM, "Auto Trim", began);
                 else if (e != null) DetailLog.failed(DetailLog.TRIM, "Auto Trim", began, String.valueOf(e));
-                else DetailLog.worked(DetailLog.TRIM, "Auto Trim", began);
+                else {
+                    DetailLog.worked(DetailLog.TRIM, "Auto Trim", began);
+                    logMadeLengths(target);
+                }
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         KeepAliveService.end(getApplicationContext(), "autotrim");
@@ -594,6 +617,32 @@ public class AutoTrimActivity extends Activity {
                 return askRest(restUs, stop);
             }
         };
+    }
+
+    /** Writes to the log how long each saved part really is, as read from the file itself. */
+    private static void logMadeLengths(File dir) {
+        File[] made = dir.listFiles();
+        if (made == null || !DetailLog.isEnabled()) return;
+        java.util.Arrays.sort(made);
+        for (File f : made) {
+            if (SplitPlan.partNumber(f.getName()) <= 0) continue;
+            android.media.MediaMetadataRetriever r = new android.media.MediaMetadataRetriever();
+            try {
+                r.setDataSource(f.getAbsolutePath());
+                long ms = Long.parseLong(r.extractMetadata(
+                        android.media.MediaMetadataRetriever.METADATA_KEY_DURATION));
+                DetailLog.add(DetailLog.TRIM, "Auto Trim made " + f.getName() + ": actual length "
+                        + SplitPlan.breakdown(ms * 1000L));
+            } catch (Throwable t) {
+                Logger.log("Auto Trim: length of a made part unknown: " + f.getName(), t);
+            } finally {
+                try {
+                    r.release();
+                } catch (Throwable ignored) {
+                    // nothing to do
+                }
+            }
+        }
     }
 
     private void showProgress(AtomicBoolean stop) {

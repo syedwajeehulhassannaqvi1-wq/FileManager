@@ -42,6 +42,29 @@ final class SplitPlan {
         return minutes * UNIT_US[MINUTE] + seconds * UNIT_US[SECOND] + milliseconds * UNIT_US[MILLISECOND];
     }
 
+    /** A length as minutes, seconds and milliseconds, for the log. */
+    static String breakdown(long us) {
+        long ms = (us + 500) / 1000;
+        return (ms / 60000) + " min " + (ms / 1000 % 60) + " sec " + (ms % 1000) + " ms (total " + ms + " ms)";
+    }
+
+    /** Which units were chosen and their numbers, for the log. A unit that is not chosen is not named. */
+    static String selection(boolean[] chosen, long[] values) {
+        StringBuilder names = new StringBuilder(), numbers = new StringBuilder();
+        int count = 0;
+        for (int u = 0; u < 3; u++) {
+            if (!chosen[u]) continue;
+            count++;
+            if (names.length() > 0) {
+                names.append(" + ");
+                numbers.append(", ");
+            }
+            names.append(UNIT_NAMES[u]).append('s');
+            numbers.append(UNIT_NAMES[u]).append("s = ").append(values[u]);
+        }
+        return (count == 1 ? "Only " : "") + names + " [" + numbers + "]";
+    }
+
     /**
      * Less than one millisecond over or under a whole number of parts is only rounding of the file's clock:
      * the length then counts as that whole number.

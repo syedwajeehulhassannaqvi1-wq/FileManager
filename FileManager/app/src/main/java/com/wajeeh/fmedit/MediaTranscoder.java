@@ -78,6 +78,14 @@ public final class MediaTranscoder {
         public float bitrateFactor = 1f;
         /** The new picture lasts exactly this long, counted from its first frame (0 = as before). */
         public long fixedLengthUs = 0;
+        /** Set while saving: the AAC encoder that was used and its settings, for {@link AacDelay}. */
+        String madeSoundEncoder;
+
+        public String madeSoundEncoder() {
+            return madeSoundEncoder;
+        }
+
+        int madeSoundRate, madeSoundChannels, madeSoundBitrate;
         /** Sample rate of the new sound (0 = like the first clip). Never more than 48000. */
         public int audioRate = 0;
         /** Bitrate of the new sound in bits per second (0 = automatic). */
@@ -496,6 +504,10 @@ public final class MediaTranscoder {
                 stretch = new FmTimeStretch(outRate, outCh);
                 stretch.setSpeed(job.speed);
             }
+            job.madeSoundEncoder = enc.getName();
+            job.madeSoundRate = outRate;
+            job.madeSoundChannels = outCh;
+            job.madeSoundBitrate = bitrate;
             Logger.log("Editor audio encoder: " + outRate + " Hz, " + outCh + " ch, " + bitrate + " bps");
         }
 
@@ -528,6 +540,11 @@ public final class MediaTranscoder {
             int from = 0, to = frames;
             if (c.startUs > 0 && ptsUs < c.startUs) from = (int) Math.min(frames, (c.startUs - ptsUs) * srcRate / 1000000L);
             if (c.endUs >= 0) to = (int) Math.max(0, Math.min(frames, (c.endUs - ptsUs) * srcRate / 1000000L));
+            if (job.exactSound) {
+                int[] w = PcmCutter.window(ptsUs, c.startUs, c.endUs, srcRate, frames);
+                from = w[0];
+                to = w[1];
+            }
             if (from >= to) return;
             int n = to - from;
             if (conv.length < n * outCh) conv = new short[n * outCh];
@@ -935,6 +952,12 @@ public final class MediaTranscoder {
                 boolean eos = (dinfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                 boolean after = ci.clip.endUs >= 0 && pts >= ci.clip.endUs;
                 boolean wanted = dinfo.size > 0 && pts >= Math.max(0, ci.clip.startUs) && !after;
+                // exact cuts: the picture that is on the screen at the start moment opens the part
+                if (job.exactSound && job.speed == 1f && dinfo.size > 0 && ci.clip.startUs > 0 && ci.fps > 0
+                        && pts < ci.clip.startUs && ci.clip.startUs - pts < (long) (1000000L / ci.fps) - 1000) {
+                    wanted = true;
+                    pts = ci.clip.startUs;
+                }
                 if (wanted && job.speed > 1f && lastOutUs >= 0
                         && EditMath.mapTimeUs(pts, ci.clip.startUs, offsetsUs[clipIdx], job.speed) - lastOutUs < 16000) {
                     wanted = false;   // fast video: more than about 60 pictures a second are not needed

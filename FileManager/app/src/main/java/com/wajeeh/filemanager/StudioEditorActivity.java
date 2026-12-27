@@ -185,6 +185,7 @@ public class StudioEditorActivity extends Activity {
     private TrimTimeline timeline;
     private LinearLayout trimTop, trimBottom, trimSliders, trimOuter;
     private long lastJumpTo = -1, lastJumpAt = 0;
+    private volatile boolean wavKeptRealLength = false;
     private long trimExpectedMs = 0;   // length the person selected, compared with the saved file
     private SeekBar posBar, startBar, endBar;
     private Picker startStep, endStep;
@@ -883,6 +884,8 @@ public class StudioEditorActivity extends Activity {
         }
         trimExpectedMs = endMs - startMs;
         job.exactSound = true;
+        job.audioRate = 48000;
+        if (isVideoFile()) job.fixedLengthUs = trimExpectedMs * 1000L;
         chooseTrimFormat(job, parts);
     }
 
@@ -1177,6 +1180,11 @@ public class StudioEditorActivity extends Activity {
         if (job.clips.isEmpty()) {
             DetailLog.toast(DetailLog.EDIT, this, "Nothing would be left after deleting", Toast.LENGTH_LONG).show();
             return;
+        }
+        if (dur != UNKNOWN) {   // the same exact length and no added silence as in Trim
+            trimExpectedMs = startMs + Math.max(0, dur - endMs);
+            job.exactSound = true;
+            job.audioRate = 48000;
         }
         askNameAndTranscode("_cut", job);
     }
@@ -2042,12 +2050,49 @@ public class StudioEditorActivity extends Activity {
                 } catch (Throwable e) {
                     err = e;
                 }
+                if (err == null && job.exactSound && !cancel.get()) {   // Trim: exactly the selected length
+                    try {
+                        int delay = com.wajeeh.fmedit.AacDelay.of(job);
+                        if (delay < 0) Logger.log("Trim: the encoder silence could not be measured");
+                        try {
+                            // the second way of setting the length starts from the file as it was saved
+                            untouchedCopy().delete();
+                            if (getCacheDir().getUsableSpace() > out.length() * 2) copyFile(out, untouchedCopy());
+                        } catch (IOException e) {
+                            untouchedCopy().delete();
+                            Logger.log("Trim: no spare copy for a second try", e);
+                        }
+                        Mp4Length.set(out, trimExpectedMs * 1000L, delay);
+                        DetailLog.add(DetailLog.EDIT, "Trim exact length set: " + SplitPlan.breakdown(
+                                trimExpectedMs * 1000L));
+                    } catch (Throwable t) {
+                        Logger.log("Trim: exact length could not be set", t);
+                    }
+                }
+                File result = out;
+                String videoNote = null;
+                if (err == null && job.exactSound && isVideoFile() && job.audio && job.madeSoundEncoder() != null
+                        && !cancel.get()) {
+                    videoNote = checkVideoSound(job, out, cancel);
+                }
+                if (err == null && job.exactSound && !isVideoFile() && !cancel.get()) {
+                    try {
+                        result = checkTrimmed(job, out, cancel);
+                    } catch (Throwable t) {
+                        Logger.log("Trim: the saved length could not be confirmed", t);
+                        err = t;
+                    }
+                }
+                untouchedCopy().delete();
+                final File saved = result;
+                final String note = videoNote;
                 final boolean madeSmaller = smaller;
                 final Throwable fe = err;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         if (cancel.get()) {
                             out.delete();
+                            saved.delete();   // the WAV made in place of the M4A
                             DetailLog.cancelled(DetailLog.EDIT, "Video export " + out.getName(), began);
                             return;
                         }
@@ -2062,7 +2107,13 @@ public class StudioEditorActivity extends Activity {
                         }
                         finishExport();
                         if (fe == null) {
-                            exportDone(out, srcSize);
+                            exportDone(saved, srcSize);
+                            if (note != null) askKeepInexact(saved, note);
+                            if (!saved.equals(out)) {
+                                announceLong("This phone could not make an M4A of exactly the selected time, "
+                                        + "so it was saved as WAV instead." + (wavKeptRealLength
+                                        ? " The file's real length differs from the selected time; see the log." : ""));
+                            }
                             if (madeSmaller) {
                                 DetailLog.toast(DetailLog.EDIT, StudioEditorActivity.this,
                                         "This phone could not save the full size, so the picture was saved smaller (720p "
@@ -2139,7 +2190,7 @@ public class StudioEditorActivity extends Activity {
         }
         new AlertDialog.Builder(this)
                 .setTitle("Save the sound as")
-                .setItems(new String[]{"WAV: exact length, large file", "M4A: small file, length can differ slightly"},
+                .setItems(new String[]{"WAV: exact length, large file", "M4A: small file, exact length"},
                         Tap.w(new DialogInterface.OnClickListener() {
                             @Override public void onClick(DialogInterface d, int which) {
                                 if (which == 1) {
@@ -2155,6 +2206,161 @@ public class StudioEditorActivity extends Activity {
                         }))
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    /** Decodes a finished file on this phone: {sample rate, channels, number of sound frames}. */
+    private long[] decodedSize(File sound, AtomicBoolean cancel) throws Exception {
+        List<long[]> all = new java.util.ArrayList<long[]>();
+        all.add(new long[]{0, Long.MAX_VALUE});
+        File check = new File(getCacheDir(), "trim_check.wav");
+        try {
+            com.wajeeh.fmedit.WavTrim.run(this, android.net.Uri.fromFile(sound), all, check, cancel,
+                    new MediaTranscoder.Progress() {
+                        @Override public void onProgress(int p) {
+                        }
+                    });
+            return WavParts.info(check);
+        } finally {
+            check.delete();
+        }
+    }
+
+    private File untouchedCopy() {
+        return new File(getCacheDir(), "trim_untouched.m4a");
+    }
+
+    private static void copyFile(File from, File to) throws IOException {
+        java.io.InputStream in = new java.io.FileInputStream(from);
+        try {
+            FileOutputStream os = new FileOutputStream(to);
+            try {
+                byte[] buf = new byte[65536];
+                for (int n; (n = in.read(buf)) > 0; ) os.write(buf, 0, n);
+            } finally {
+                os.close();
+            }
+        } finally {
+            in.close();
+        }
+    }
+
+    /**
+     * Counts the sound samples of a saved video on this phone, and tries the second way of setting the length
+     * when they are not exact. Returns null when exact, otherwise what to tell the person.
+     */
+    private String checkVideoSound(MediaTranscoder.Job job, File video, AtomicBoolean cancel) {
+        File untouched = untouchedCopy(), first = new File(getCacheDir(), "trim_first.mp4");
+        try {
+            long[] i = decodedSize(video, cancel);
+            int delay = com.wajeeh.fmedit.AacDelay.of(job);
+            double wanted = trimExpectedMs * i[0] / 1000.0;
+            Logger.log("Trim video check on " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+                    + ", Android " + android.os.Build.VERSION.RELEASE + ": encoder delay " + delay
+                    + ", sample rate " + i[0] + ", wanted " + wanted + " samples, got " + i[2]
+                    + ", extra (padding) " + (i[2] - wanted));
+            if (i[2] * 1000 == trimExpectedMs * i[0]) return null;
+            if (delay >= 0 && untouched.exists() && getCacheDir().getUsableSpace() > video.length() * 2) {
+                copyFile(video, first);
+                boolean better = false;
+                try {
+                    copyFile(untouched, video);
+                    Mp4Length.setGapless(video, trimExpectedMs * 1000L, delay);
+                    long[] again = decodedSize(video, cancel);
+                    Logger.log("Trim video second check: " + again[2] + " samples");
+                    better = again[2] * 1000 == trimExpectedMs * again[0];
+                } finally {
+                    if (!better) copyFile(first, video);
+                }
+                if (better) return null;
+            }
+            return "The sound of this video is " + Math.round(i[2] - wanted) + " samples ("
+                    + String.format(java.util.Locale.US, "%.2f", (i[2] - wanted) * 1000 / i[0])
+                    + " milliseconds) longer or shorter than the selected time. A minus sign means shorter.";
+        } catch (Exception e) {
+            Logger.log("Trim: the saved video could not be checked", e);
+            return "The length of the sound in this video could not be checked on this phone.";
+        } finally {
+            untouched.delete();
+            first.delete();
+        }
+    }
+
+    private void askKeepInexact(final File file, String note) {
+        new AlertDialog.Builder(this)
+                .setTitle("The length is not confirmed exact")
+                .setMessage(note + " Do you want to keep the saved file?")
+                .setCancelable(false)
+                .setPositiveButton("Keep", null)
+                .setNegativeButton("Delete", Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        if (file.delete()) {
+                            MediaScannerConnection.scanFile(StudioEditorActivity.this,
+                                    new String[]{file.getAbsolutePath()}, null, null);
+                            announceLong("Deleted");
+                        }
+                    }
+                }))
+                .show();
+    }
+
+    private boolean fitTrimWav(File wav, List<long[]> parts, AtomicBoolean cancel) throws IOException {
+        boolean openEnd = parts.get(parts.size() - 1)[1] == Long.MAX_VALUE;
+        boolean exact = WavParts.fit(wav, trimExpectedMs, openEnd, parts.size(), cancel);
+        long[] i = WavParts.info(wav);
+        Logger.log("Trim WAV: " + i[2] + " samples at " + i[0] + " Hz, selected " + trimExpectedMs + " ms, exact "
+                + exact);
+        return exact;
+    }
+
+    /**
+     * Decodes the finished M4A on this phone and counts its samples. When they are not exactly the selected
+     * time, the M4A is removed and the same selection is saved as WAV. Returns the file that was kept.
+     */
+    private File checkTrimmed(MediaTranscoder.Job job, File m4a, AtomicBoolean cancel) throws Exception {
+        int delay = com.wajeeh.fmedit.AacDelay.of(job);
+        long[] size = decodedSize(m4a, cancel);
+        long rate = size[0], frames = size[2];
+        MediaTranscoder.Progress quiet = new MediaTranscoder.Progress() {
+            @Override public void onProgress(int p) {
+            }
+        };
+        long wanted = trimExpectedMs * rate;   // in thousandths of a sample
+        boolean exact = frames * 1000 == wanted;
+        Logger.log("Trim M4A check on " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+                + ", Android " + android.os.Build.VERSION.RELEASE + ": encoder delay " + delay
+                + " samples, sample rate " + rate + " Hz, wanted " + (wanted / 1000.0) + " samples, got " + frames
+                + ", extra (padding) " + (frames - wanted / 1000.0) + ", length " + (frames * 1000.0 / rate)
+                + " ms, exact " + exact);
+        if (exact) return m4a;
+        // second way: all samples stay in the file and the edit list marks the part to play
+        File untouched = untouchedCopy();
+        if (delay >= 0 && untouched.exists()) {
+            try {
+                copyFile(untouched, m4a);
+                Mp4Length.setGapless(m4a, trimExpectedMs * 1000L, delay);
+                long[] i = decodedSize(m4a, cancel);
+                Logger.log("Trim M4A second check: " + i[2] + " samples at " + i[0] + " Hz");
+                if (i[2] * 1000 == trimExpectedMs * i[0]) return m4a;
+            } catch (IOException e) {
+                Logger.log("Trim M4A second way failed", e);
+            }
+        }
+        if (!m4a.delete()) throw new IOException("The inexact M4A could not be removed");
+        List<long[]> parts = new java.util.ArrayList<long[]>();
+        for (MediaTranscoder.Clip c : job.clips) {
+            parts.add(new long[]{c.startUs / 1000, c.endUs < 0 ? Long.MAX_VALUE : c.endUs / 1000});
+        }
+        String name = m4a.getName();
+        File wav = Util.uniqueFile(m4a.getParentFile(), name.substring(0, name.lastIndexOf('.')) + ".wav");
+        boolean ok = false;
+        try {
+            com.wajeeh.fmedit.WavTrim.run(this, uri, parts, wav, cancel, quiet);
+            wavKeptRealLength = !fitTrimWav(wav, parts, cancel);
+            ok = !cancel.get();
+        } finally {
+            if (!ok) wav.delete();
+        }
+        return wav;
     }
 
     private void runWav(final List<long[]> parts, final File out) {
@@ -2179,6 +2385,7 @@ public class StudioEditorActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 Throwable err = null;
+                boolean exact = true;
                 try {
                     com.wajeeh.fmedit.WavTrim.run(StudioEditorActivity.this, uri, parts, out, cancel,
                             new MediaTranscoder.Progress() {
@@ -2192,10 +2399,12 @@ public class StudioEditorActivity extends Activity {
                                     });
                                 }
                             });
+                    if (!cancel.get()) exact = fitTrimWav(out, parts, cancel);
                 } catch (Throwable t) {
                     err = t;
                 }
                 final Throwable fe = err;
+                final boolean isExact = exact;
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         if (cancel.get() || fe != null) out.delete();
@@ -2203,10 +2412,12 @@ public class StudioEditorActivity extends Activity {
                         finishExport();
                         if (fe == null) {
                             exportDone(out, srcSize);
+                            if (!isExact) announceLong("Note: the file ends earlier or later than the selected time, "
+                                    + "because its real length differs from the length shown. All real sound was kept.");
                         } else {
                             Logger.log("Trim WAV export error", fe);
                             announceLong("This file could not be saved as WAV: " + fe.getMessage()
-                                    + ". You can press Save again and choose M4A.");
+                                    + ". No file was kept. Details are in the log file.");
                         }
                     }
                 });

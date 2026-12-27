@@ -73,6 +73,9 @@ final class MediaSplitter {
         this.progress = progress;
     }
 
+    /** Cut at the exact time: sound alone becomes WAV, video is saved again and given the exact length. */
+    boolean exact = false;
+
     /** Writes the parts into dir. Call from a background thread. */
     void split(boolean wantVideo) throws Exception {
         MediaExtractor v = new MediaExtractor();
@@ -107,6 +110,10 @@ final class MediaSplitter {
                 audioFirstUs = t[0];
                 audioEndUs = t[1] < 0 ? 0 : t[1] + (t[2] > 0 ? t[2] : 23000);
             }
+            if (exact && vf == null && af != null && !isWav(af)) {
+                exactSound();
+                return;
+            }
             // the length written in a file can be wrong (VBR MP3): trust where the samples really end
             long real = Math.max(videoEndUs, audioEndUs);
             if (real > 0) length = real;
@@ -126,7 +133,10 @@ final class MediaSplitter {
             }
             progress.onPlan(totalUs, partUs);
             try {
-                if (vf != null) copy(v, vf, a, af, length);
+                if (vf != null) {
+                    if (exact) throw new CannotCopy();   // copied pictures cannot start and end anywhere
+                    copy(v, vf, a, af, length);
+                }
                 else copySound(a, af, length);
             } catch (CannotCopy e) {
                 Logger.log("Auto Trim: cutting exactly, the parts are saved again");
@@ -141,6 +151,82 @@ final class MediaSplitter {
         } finally {
             v.release();
             a.release();
+        }
+    }
+
+    private void exactSound() throws Exception {
+        File full = new File(dir, ".full.wav"), fine = new File(dir, ".fine.wav");
+        try {
+            java.util.List<long[]> all = new java.util.ArrayList<long[]>();
+            all.add(new long[]{0, Long.MAX_VALUE});
+            com.wajeeh.fmedit.WavTrim.run(ctx, uri, all, full, cancel, new MediaTranscoder.Progress() {
+                @Override public void onProgress(int p) {
+                    progress.onProgress(p / 2);
+                }
+            });
+            long[] info = WavParts.info(full);
+            File from48 = full;
+            if (!WavParts.fits(partUs, info[0])) {
+                // the chosen time falls between two samples at this rate
+                if (!WavParts.toFineRate(full, fine, cancel)) throw new MediaTranscoder.CancelledException();
+                full.delete();
+                from48 = fine;
+                info = WavParts.info(fine);
+            }
+            int rate = (int) info[0], channels = (int) info[1];
+            long frames = info[2];
+            // counted from the samples themselves: no rounding to whole parts, or a part would be longer or shorter
+            totalUs = frames * 1000000L / rate;
+            com.wajeeh.filemanager.Logger.log("Auto Trim: decoded " + frames + " samples at " + rate + " Hz, each part "
+                    + (partUs * rate / 1000000L) + " samples");
+            long count = SplitPlan.fullParts(totalUs, partUs) + (SplitPlan.restUs(totalUs, partUs) > 0 ? 1 : 0);
+            if (count > SplitPlan.MAX_PARTS) {
+                throw new IOException("This time would make more than " + SplitPlan.MAX_PARTS
+                        + " parts. Choose a longer time");
+            }
+            progress.onPlan(totalUs, partUs);
+            for (int i = 0; i < count; i++) {
+                if (cancel.get()) throw new MediaTranscoder.CancelledException();
+                if (!wanted(i)) return;
+                progress.onPart(i + 1);
+                long from = SplitPlan.wavFrame(i, partUs, rate);
+                long to = i + 1 == count ? frames : SplitPlan.wavFrame(i + 1, partUs, rate);
+                File made = part(i + 1, ".wav");
+                WavParts.write(from48, made, from, to - from, rate, channels);
+                // every part is counted again after writing
+                long wrote = WavParts.info(made)[2];
+                if (wrote != to - from || (i + 1 < count && wrote * 1000000L != partUs * rate)) {
+                    made.delete();
+                    throw new IOException("Part " + (i + 1) + " has " + wrote + " samples, which is not the chosen time");
+                }
+                progress.onProgress((int) (50 + 50 * (i + 1) / count));
+            }
+        } finally {
+            full.delete();
+            fine.delete();
+        }
+    }
+
+    /** Decodes the sound of a saved part on this phone and compares its samples with the chosen time. */
+    private boolean soundIsExact(File part, long targetUs) {
+        File check = new File(dir, ".check.wav");
+        try {
+            java.util.List<long[]> all = new java.util.ArrayList<long[]>();
+            all.add(new long[]{0, Long.MAX_VALUE});
+            com.wajeeh.fmedit.WavTrim.run(ctx, android.net.Uri.fromFile(part), all, check, cancel,
+                    new MediaTranscoder.Progress() {
+                        @Override public void onProgress(int p) {
+                        }
+                    });
+            long[] i = WavParts.info(check);
+            com.wajeeh.filemanager.Logger.log("Auto Trim sound check " + part.getName() + ": " + i[2]
+                    + " samples at " + i[0] + " Hz, wanted " + (targetUs * i[0] / 1000000.0));
+            return i[2] * 1000000L == targetUs * i[0];
+        } catch (Exception e) {
+            com.wajeeh.filemanager.Logger.log("Auto Trim: the sound of a part could not be checked", e);
+            return false;
+        } finally {
+            check.delete();
         }
     }
 
@@ -548,7 +634,9 @@ final class MediaSplitter {
             job.audio = sound != null && from < audioEndUs;
             job.clips.add(new MediaTranscoder.Clip(uri, from, last ? -1 : starts[i + 1]));
             job.bitrateFactor = 1.25f;
+            job.audioRate = 48000;   // every millisecond is a whole number of samples
             if (picture) job.fixedLengthUs = span;
+            job.exactSound = video;   // sample-exact sound cuts and the right first picture
             if (sound != null && sound.containsKey(MediaFormat.KEY_SAMPLE_RATE)
                     && sound.getInteger(MediaFormat.KEY_SAMPLE_RATE) >= 32000) {
                 boolean mono = sound.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
@@ -577,6 +665,24 @@ final class MediaSplitter {
                     addNote("This phone could not save the full picture size, so some parts are 1080p.");
                     job.maxShortSide = 1080;
                     MediaTranscoder.run(ctx, job, out, cancel, shown);
+                }
+                {
+                    try {
+                        int delay = com.wajeeh.fmedit.AacDelay.of(job);
+                        if (delay < 0) {
+                            Logger.log("Auto Trim: the encoder silence could not be measured");
+                            addNote("The silence made by this phone could not be measured for part " + (i + 1) + ".");
+                        }
+                        long target = Math.abs(span - partUs) < 1000 ? partUs : span;
+                        Mp4Length.set(out, target, delay);
+                        if (picture && job.audio && !soundIsExact(out, target)) {
+                            addNote("The sound of part " + (i + 1) + " is not exactly the chosen time on this "
+                                    + "phone. Details are in the log.");
+                        }
+                    } catch (IOException e) {
+                        Logger.log("Auto Trim: exact length could not be set", e);
+                        addNote("The exact length could not be set for part " + (i + 1) + ".");
+                    }
                 }
             } catch (Exception e) {
                 // a rest too tiny for the phone's encoder stays on the part before it: nothing is lost
