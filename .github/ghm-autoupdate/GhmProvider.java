@@ -61,7 +61,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * GitHub Manager Auto Update (kit version 8).
+ * GitHub Manager Auto Update (kit version 10).
  * Added to the app automatically at build time. It
  *  - checks the latest GitHub Release of this repository every time the app is opened (and again every 30 minutes),
  *  - keeps retrying with growing pauses, and as soon as the network comes back, if a check failed,
@@ -187,6 +187,7 @@ public class GhmProvider extends ContentProvider {
             @Override public void onActivityStarted(Activity activity) { }
             @Override public void onActivityResumed(Activity activity) {
                 current = activity;
+                askNotifyOnce(activity);
                 if (readyApk != null && installWanted) {
                     tryInstall(activity);
                     return;
@@ -543,16 +544,13 @@ public class GhmProvider extends ContentProvider {
         shown = new AlertDialog.Builder(act)
             .setTitle("Update available")
             .setView(box)
-            .setPositiveButton("Update Now", new DialogInterface.OnClickListener() {
+            .setPositiveButton("Update", new DialogInterface.OnClickListener() {
                 @Override public void onClick(DialogInterface d, int w) { startDownload(act, info); }
-            })
-            .setNegativeButton("Later", new DialogInterface.OnClickListener() {
-                @Override public void onClick(DialogInterface d, int w) { askNotifyOnce(act); }
             })
             .show();
     }
 
-    /** After "Later": ask once for the notification permission so a background check can remind the user. */
+    /** Asks once for the notification permission, so the background check can tell the user about a new version. */
     private static void askNotifyOnce(Activity a) {
         try {
             if (Build.VERSION.SDK_INT >= 33 && !prefs().getBoolean("asked_notify", false)
@@ -684,8 +682,14 @@ public class GhmProvider extends ContentProvider {
             })
             .setPositiveButton("Install", new DialogInterface.OnClickListener() {
                 @Override public void onClick(DialogInterface d, int w) {
+                    // The dialog is still on screen while this runs. tryInstall() refuses to start while a dialog is
+                    // showing, which made the first tap on Install do nothing. Close it first, then install.
+                    try { d.dismiss(); } catch (Exception ignored) { }
+                    shown = null;
                     installWanted = true;
-                    tryInstall(act);
+                    UI.post(new Runnable() {
+                        @Override public void run() { tryInstall(act); }
+                    });
                 }
             })
             .show();
@@ -759,6 +763,8 @@ public class GhmProvider extends ContentProvider {
         try {
             if (Build.VERSION.SDK_INT >= 33
                 && c.checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) return;
+            SharedPreferences sp = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            if (sp.getLong("notified", -1) == i.code) return; // one notification per version
             NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
             if (Build.VERSION.SDK_INT >= 26) {
                 nm.createNotificationChannel(new NotificationChannel("ghm_update", "App updates", NotificationManager.IMPORTANCE_DEFAULT));
@@ -767,13 +773,18 @@ public class GhmProvider extends ContentProvider {
             open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             int flags = Build.VERSION.SDK_INT >= 23 ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT) : PendingIntent.FLAG_UPDATE_CURRENT;
             PendingIntent pi = PendingIntent.getActivity(c, 0, open, flags);
+            CharSequence appName = c.getApplicationInfo().loadLabel(c.getPackageManager());
+            String line = "Version " + i.name + " is ready. Tap to update.";
+            String notes = i.notes.length() > 400 ? i.notes.substring(0, 400) + "..." : i.notes;
             Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(c, "ghm_update") : new Notification.Builder(c);
             b.setSmallIcon(c.getApplicationInfo().icon)
-                .setContentTitle("Update available")
-                .setContentText("Version " + i.name + " is ready. Tap to update.")
+                .setContentTitle(appName + ": update available")
+                .setContentText(line)
+                .setStyle(new Notification.BigTextStyle().bigText(notes.length() > 0 ? line + "\n\nWhat's new:\n" + notes : line))
                 .setContentIntent(pi)
                 .setAutoCancel(true);
             nm.notify(4712, b.build());
+            sp.edit().putLong("notified", i.code).apply();
         } catch (Throwable ignored) {
         }
     }
@@ -781,13 +792,28 @@ public class GhmProvider extends ContentProvider {
     private static void scheduleBackgroundCheck(Application a) {
         if (Build.VERSION.SDK_INT < 24) return;
         try {
+            NotificationManager nm = (NotificationManager) a.getSystemService(Context.NOTIFICATION_SERVICE);
+            nm.cancel(4712); // the app is open: the update dialog tells the user
+        } catch (Throwable ignored) {
+        }
+        try {
             JobScheduler js = (JobScheduler) a.getSystemService(Context.JOB_SCHEDULER_SERVICE);
-            if (js.getPendingJob(4711) != null) return;
-            JobInfo job = new JobInfo.Builder(4711, new ComponentName(a, GhmJobService.class))
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(12L * 60L * 60L * 1000L)
-                .build();
-            js.schedule(job);
+            js.cancel(4711); // the old 12 hour job of earlier versions
+            if (js.getPendingJob(4713) != null) return;
+            ComponentName cn = new ComponentName(a, GhmJobService.class);
+            try {
+                js.schedule(new JobInfo.Builder(4713, cn)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPeriodic(60L * 60L * 1000L)
+                    .setPersisted(true)
+                    .build());
+            } catch (Exception e) {
+                // no permission to restart after a reboot: still check every hour while the phone stays on
+                js.schedule(new JobInfo.Builder(4713, cn)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPeriodic(60L * 60L * 1000L)
+                    .build());
+            }
         } catch (Throwable ignored) {
         }
     }
