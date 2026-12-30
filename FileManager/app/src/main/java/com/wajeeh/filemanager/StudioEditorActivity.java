@@ -1,0 +1,2029 @@
+package com.wajeeh.filemanager;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.Intent;
+import android.database.Cursor;
+import android.media.MediaMetadataRetriever;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.OpenableColumns;
+import android.view.Gravity;
+import android.view.Surface;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.Spinner;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.wajeeh.fmedit.MediaTranscoder;
+import com.wajeeh.fmengine.FmPlayer;
+import com.wajeeh.fmengine.FmVideoLayout;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import android.widget.SeekBar;
+import android.widget.AdapterView;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Locale;
+
+public class StudioEditorActivity extends Activity {
+    private class Picker {
+        final Spinner unit;
+        final Spinner[] amount = new Spinner[3];
+
+        Picker(final LinearLayout row, final String n, int unitAt, int amountAt, final Runnable changed) {
+            unit = combo(row, StepTime.UNITS, n + " unit");
+            for (int u = 0; u < 3; u++) {
+                String[] values = new String[StepTime.MAX[u]];
+                for (int i = 0; i < values.length; i++) values[i] = String.valueOf(i + 1);
+                amount[u] = combo(row, values, n + " " + StepTime.UNITS[u] + " amount");
+            }
+            amount[unitAt].setSelection(amountAt - 1);
+            unit.setSelection(unitAt);
+            AdapterView.OnItemSelectedListener l = new AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(AdapterView<?> p, View v, int i, long id) {
+                    int at = unit.getSelectedItemPosition();
+                    unit.setContentDescription(n + " unit, " + StepTime.UNITS[at]);
+                    for (int u = 0; u < 3; u++) {
+                        show(amount[u], u == at);
+                        amount[u].setContentDescription(n + " amount, "
+                                + (amount[u].getSelectedItemPosition() + 1) + " " + StepTime.UNITS[u]);
+                    }
+                    if (changed != null) changed.run();
+                }
+
+                @Override public void onNothingSelected(AdapterView<?> p) {
+                }
+            };
+            unit.setOnItemSelectedListener(l);
+            for (Spinner a : amount) a.setOnItemSelectedListener(l);
+            for (int u = 0; u < 3; u++) show(amount[u], u == unitAt);
+        }
+
+        private Spinner combo(LinearLayout row, String[] values, String prompt) {
+            Spinner sp = new Spinner(StudioEditorActivity.this);
+            sp.setPrompt(prompt);
+            sp.setContentDescription(prompt);
+            sp.setMinimumHeight(dp(48));
+            ArrayAdapter<String> a = new ArrayAdapter<String>(StudioEditorActivity.this,
+                    android.R.layout.simple_spinner_item, values);
+            a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+            sp.setAdapter(a);
+            if (row.getOrientation() == LinearLayout.HORIZONTAL) row.addView(sp, weight());
+            else row.addView(sp, matchWrap());
+            return sp;
+        }
+
+        long ms() {
+            int u = unit.getSelectedItemPosition();
+            return StepTime.ms(u, amount[u].getSelectedItemPosition() + 1);
+        }
+
+        String describe() {
+            int u = unit.getSelectedItemPosition();
+            return (amount[u].getSelectedItemPosition() + 1) + " " + StepTime.UNITS[u];
+        }
+    }
+
+    private static class Group {
+        final String name;
+        Picker picker;
+
+        Group(String name) {
+            this.name = name;
+        }
+
+        long step() {
+            return picker.ms();
+        }
+
+        String describe() {
+            return picker.describe();
+        }
+    }
+
+    private static final long UNKNOWN = -1;
+
+    private FmPlayer player;
+    private Uri uri;
+    private String fileName = "media";
+    private boolean hasVideo = false;
+    private boolean isVideoKnown = false;
+
+    private long startMs = -1;
+    private long endMs = -1;
+    private long previewEnd = -1;
+
+    private Button playBtn;
+    private Button fadeBtn, joinBtn;
+    private Button autoTrimBtn;
+    private LinearLayout frameRow;
+    private String sizeText;
+
+    private static final int MENU = 0, TRIM = 1, JOIN = 2, SPEED = 3, VOLUME = 4, FADE = 5,
+            MUTE = 6, EXTRACT = 7, COMPRESS = 8;
+    private static final String[] TOOL_NAMES = {"", "Trim video", "Join videos",
+            "Change speed", "Volume", "Fade in and fade out", "Mute video",
+            "Extract the sound", "Reduce file size"};
+    private static final String[] TOOL_HELP = {"",
+            "Set the markers, then use Delete or Center Delete. Nothing is saved until you press Save. Auto Trim needs no markers: it splits the whole file into parts of the time you choose.",
+            "Press Join with other videos and choose the videos to add after this one. Whole videos are joined.",
+            "Press the button to choose the speed. Without markers the whole video is used.",
+            "Press the button to choose how loud. Without markers the whole video is used.",
+            "Press the button to choose the fade. Without markers the whole video is used.",
+            "Press Mute video to remove the sound. Without markers the whole video is used.",
+            "Press the button to save the sound as an audio file. Without markers the whole sound is used.",
+            "Press the button to make a smaller file. Without markers the whole video is used."};
+    private int tool = MENU;
+    private int markerTool = MENU;
+    private Button trimBtn, previewBtn, clearBtn, backBtn;
+    private Button trimFpsBtn;
+    private int trimFps = 0;
+    private TextView toolHeading, toolHelp, editHeading, customLabel;
+    private Button rewBtn, fwdBtn;
+    private LinearLayout menuBox, customRow, markerBox, bottomBar, rootBox;
+    private RadioGroup customChoice;
+    private Button fineBtn;
+    private boolean fineOpen = false;
+    private ScrollView scroller;
+    private TextView info;
+    private FmVideoLayout videoView;
+    private RadioButton useStart;
+    private TrimTimeline timeline;
+    private LinearLayout trimTop, trimBottom, trimSliders, trimOuter;
+    private long lastJumpTo = -1, lastJumpAt = 0;
+    private volatile boolean wavKeptRealLength = false;
+    private long trimExpectedMs = 0;
+    private SeekBar posBar, startBar, endBar;
+    private Picker startStep, endStep;
+    private Group startG;
+    private Group endG;
+
+    private AlertDialog progressDlg;
+    private boolean exporting = false;
+    private String lastInfo = "";
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            if (tool == TRIM) followTimeline();
+            updateInfo();
+            if (previewEnd >= 0 && player != null && position() >= previewEnd) {
+                player.pause();
+                previewEnd = -1;
+                announce("Preview finished");
+            }
+            handler.postDelayed(this, tool == TRIM ? 50 : 500);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        uri = findUri();
+        if (uri == null) {
+            DetailLog.toast(DetailLog.EDIT, this, "No file to edit", Toast.LENGTH_LONG).show();
+            Logger.log("Media Studio started without a file");
+            finish();
+            return;
+        }
+        fileName = displayName(uri);
+        setTitle("Edit: " + fileName);
+        DetailLog.add(DetailLog.EDIT, "Editing file: " + fileName);
+        Logger.log("Media Studio edit: " + uri);
+
+        buildUi();
+        startPlayer();
+    }
+
+    private Uri findUri() {
+        try {
+            String path = getIntent().getStringExtra("path");
+            if (path != null) return Uri.fromFile(new File(path));
+            Uri u = getIntent().getData();
+            if (u != null) return u;
+            if (Intent.ACTION_SEND_MULTIPLE.equals(getIntent().getAction())) {
+                ArrayList<Uri> list = getIntent().getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                if (list != null && !list.isEmpty()) return list.get(0);
+            }
+            return (Uri) getIntent().getParcelableExtra(Intent.EXTRA_STREAM);
+        } catch (Throwable t) {
+            Logger.log("Media Studio findUri error", t);
+            return null;
+        }
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    private Button makeButton(String text, String desc, float size) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setContentDescription(desc);
+        b.setTextSize(size);
+        b.setAllCaps(false);
+        return b;
+    }
+
+    private TextView makeLabel(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(16);
+        t.setTextColor(0xFF000000);
+        t.setPadding(dp(4), dp(8), dp(4), 0);
+        return t;
+    }
+
+    private TextView makeHeading(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(20);
+        t.setTextColor(0xFF000000);
+        t.setPadding(dp(4), dp(18), dp(4), dp(4));
+        Util.setHeading(t);
+        return t;
+    }
+
+    private LinearLayout.LayoutParams matchWrap() {
+        return new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    }
+
+    private LinearLayout.LayoutParams weight() {
+        return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    }
+
+    private void buildUi() {
+        int pad = dp(12);
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+
+        ScrollView sv = new ScrollView(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, pad, pad, pad);
+        sv.addView(root);
+        outer.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        rootBox = root;
+        scroller = sv;
+
+        backBtn = makeButton("Back to all tools", "Back to all tools", 18);
+        root.addView(backBtn, matchWrap());
+        toolHeading = makeHeading("");
+        root.addView(toolHeading, matchWrap());
+        toolHelp = makeLabel("");
+        root.addView(toolHelp, matchWrap());
+        menuBox = new LinearLayout(this);
+        menuBox.setOrientation(LinearLayout.VERTICAL);
+        TextView menuHeading = makeHeading("Video editing tools");
+        menuBox.addView(menuHeading, matchWrap());
+        for (int i = TRIM; i <= COMPRESS; i++) {
+            final int which = i;
+            Button b = makeButton(TOOL_NAMES[i], TOOL_NAMES[i], 18);
+            b.setOnClickListener(Tap.w(new View.OnClickListener() {
+                @Override public void onClick(View v) { openTool(which); }
+            }));
+            menuBox.addView(b, matchWrap());
+        }
+        root.addView(menuBox, matchWrap());
+        backBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { openTool(MENU); }
+        }));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        Button rew = rewBtn = makeButton("Back 10 s", "Rewind 10 seconds", 16);
+        playBtn = makeButton("Pause", "Pause", 16);
+        Button fwd = fwdBtn = makeButton("Forward 10 s", "Forward 10 seconds", 16);
+        row.addView(rew, weight());
+        row.addView(playBtn, weight());
+        row.addView(fwd, weight());
+        root.addView(row, matchWrap());
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        Button cRew = makeButton("Custom Back", "Custom rewind by the selected time", 16);
+        Button cFwd = makeButton("Custom Forward", "Custom forward by the selected time", 16);
+        row2.addView(cRew, weight());
+        row2.addView(cFwd, weight());
+        root.addView(row2, matchWrap());
+        customRow = row2;
+
+        frameRow = new LinearLayout(this);
+        frameRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button prevPic = makeButton("Previous picture", "Previous picture, one frame back", 16);
+        Button nextPic = makeButton("Next picture", "Next picture, one frame forward", 16);
+        frameRow.addView(prevPic, weight());
+        frameRow.addView(nextPic, weight());
+        root.addView(frameRow, matchWrap());
+        prevPic.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { stepPicture(-1); }
+        }));
+        nextPic.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { stepPicture(1); }
+        }));
+
+        customLabel = makeLabel("Custom Back and Custom Forward use the settings of:");
+        root.addView(customLabel);
+        RadioGroup rg = new RadioGroup(this);
+        rg.setOrientation(RadioGroup.VERTICAL);
+        useStart = new RadioButton(this);
+        Tap.box(useStart);
+        useStart.setText("Start Marker settings");
+        useStart.setTextSize(16);
+        useStart.setId(View.generateViewId());
+        RadioButton useEnd = new RadioButton(this);
+        Tap.box(useEnd);
+        useEnd.setText("End Marker settings");
+        useEnd.setTextSize(16);
+        useEnd.setId(View.generateViewId());
+        rg.addView(useStart);
+        rg.addView(useEnd);
+        useStart.setChecked(true);
+        root.addView(rg, matchWrap());
+        customChoice = rg;
+
+        info = new TextView(this);
+        info.setTextSize(16);
+        info.setTextColor(0xFF000000);
+        info.setPadding(dp(4), dp(10), dp(4), dp(10));
+        root.addView(info, matchWrap());
+
+        trimSliders = new LinearLayout(this);
+        trimSliders.setOrientation(LinearLayout.VERTICAL);
+        posBar = addSlider("Playback position", 0);
+        startBar = addSlider("Start Marker", 1);
+        endBar = addSlider("End Marker", 2);
+        root.addView(trimSliders, matchWrap());
+
+        videoView = new FmVideoLayout(this);
+        videoView.setVisibility(View.GONE);
+        videoView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        root.addView(videoView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(200)));
+
+        markerBox = new LinearLayout(this);
+        markerBox.setOrientation(LinearLayout.VERTICAL);
+        startG = new Group("Start");
+        markerBox.addView(makeHeading("Start Marker settings"));
+        addMarkerSettings(markerBox, startG, true);
+
+        endG = new Group("End");
+        markerBox.addView(makeHeading("End Marker settings"));
+        addMarkerSettings(markerBox, endG, false);
+
+        editHeading = makeHeading("Editing");
+        root.addView(editHeading);
+        trimBtn = makeButton("Trim: keep only the part between the markers",
+                "Trim. Keep only the part between the Start Marker and the End Marker", 16);
+        root.addView(trimBtn, matchWrap());
+        trimFpsBtn = makeButton("Frame rate: Original", "Frame rate of the trimmed video", 16);
+        trimFpsBtn.setContentDescription("Frame rate of the trimmed video: Original");
+        trimFpsBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { chooseTrimFps(); }
+        }));
+        trimFpsBtn.setVisibility(View.GONE);
+        root.addView(trimFpsBtn, matchWrap());
+        autoTrimBtn = makeButton("Auto Trim",
+                "Auto Trim. Split the whole file into parts of the time you choose", 16);
+        root.addView(autoTrimBtn, matchWrap());
+        autoTrimBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!checkReady()) return;
+                player.pause();
+                startActivity(new Intent(StudioEditorActivity.this, AutoTrimActivity.class)
+                        .setData(uri).putExtra("name", fileName).putExtra("video", isVideoFile()));
+            }
+        }));
+        previewBtn = makeButton("Preview the part between the markers",
+                "Preview. Play only the part between the Start Marker and the End Marker", 16);
+        root.addView(previewBtn, matchWrap());
+        clearBtn = makeButton("Clear both markers", "Clear Start Marker and End Marker", 16);
+        root.addView(clearBtn, matchWrap());
+        fadeBtn = makeButton("Fade in and fade out",
+                "Fade in and fade out. The sound slowly starts or slowly ends", 16);
+        root.addView(fadeBtn, matchWrap());
+        joinBtn = makeButton("Join with other audio files", "Join with other files into one file", 16);
+        root.addView(joinBtn, matchWrap());
+
+        fineBtn = makeButton("Fine marker settings", "Fine marker settings", 16);
+        root.addView(fineBtn, matchWrap());
+        root.removeView(customRow);
+        root.removeView(customLabel);
+        root.removeView(customChoice);
+        root.addView(customRow, matchWrap());
+        root.addView(customLabel);
+        root.addView(customChoice, matchWrap());
+        root.addView(markerBox, matchWrap());
+        fineBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                fineOpen = !fineOpen;
+                showTool();
+                fineBtn.announceForAccessibility(fineOpen ? "Settings are shown below" : "Settings are closed");
+            }
+        }));
+
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(Gravity.CENTER_VERTICAL);
+        bottom.setPadding(dp(4), dp(4), dp(4), dp(4));
+        Button startBtn = makeButton("Start Marker", "Start Marker. Set the starting point at the current position", 14);
+        Button endBtn = makeButton("End Marker", "End Marker. Set the ending point at the current position", 14);
+        bottom.addView(startBtn, weight());
+        bottom.addView(endBtn, weight());
+        outer.addView(bottom, matchWrap());
+        bottomBar = bottom;
+        buildTrimPanels(outer);
+        updateTypeButtons();
+
+        setContentView(outer);
+
+        playBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (player == null) return;
+                previewEnd = -1;
+                if (player.isPlaying()) {
+                    player.pause();
+                } else {
+                    if (tool == TRIM && timeline != null && timeline.jumpFrom(player.getTimeMs()) == -2) {
+                        player.seekTo(timeline.toSource(0));
+                    }
+                    player.play();
+                }
+            }
+        }));
+        rew.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { moveBy(-10000, "Back 10 seconds"); }
+        }));
+        fwd.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { moveBy(10000, "Forward 10 seconds"); }
+        }));
+        cRew.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { customMove(-1); }
+        }));
+        cFwd.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { customMove(1); }
+        }));
+        startBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (player == null) return;
+                startMs = player.getTimeMs();
+                announce("Start marker set at " + fmt(startMs));
+                updateInfo();
+            }
+        }));
+        endBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (player == null) return;
+                endMs = player.getTimeMs();
+                announce("End marker set at " + fmt(endMs));
+                updateInfo();
+            }
+        }));
+        trimBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { doTrim(); }
+        }));
+        previewBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { doPreview(); }
+        }));
+        clearBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startMs = -1;
+                endMs = -1;
+                if (tool == TRIM && timeline != null) {
+                    startMs = 0;
+                    endMs = timeline.length();
+                    syncSliders();
+                }
+                announce("Both markers cleared");
+                updateInfo();
+            }
+        }));
+        fadeBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { doFade(); }
+        }));
+        joinBtn.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { doJoin(); }
+        }));
+    }
+
+    private Button trimButton(LinearLayout row, String text, String desc, final Runnable action) {
+        Button b = makeButton(text, desc, 15);
+        b.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { action.run(); }
+        }));
+        row.addView(b, weight());
+        return b;
+    }
+
+    private LinearLayout ltrRow(LinearLayout parent) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        parent.addView(row, matchWrap());
+        return row;
+    }
+
+    private void buildTrimPanels(LinearLayout outer) {
+        trimTop = new LinearLayout(this);
+        trimTop.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout first = ltrRow(trimTop);
+        trimButton(first, "Save", "Save. Confirm and save a new file in the folder Trim", new Runnable() {
+            @Override public void run() { saveTrim(); }
+        });
+        trimButton(first, "Auto Trim", "Auto Trim. Split the whole original file into parts of the time you choose",
+                new Runnable() {
+                    @Override public void run() { autoTrimBtn.performClick(); }
+                });
+        LinearLayout marks = ltrRow(trimTop);
+        trimButton(marks, "Start Marker", "Start Marker. Set it at the current position", new Runnable() {
+            @Override public void run() { if (ready()) setMarker(true, position(), false); }
+        });
+        trimButton(marks, "End Marker", "End Marker. Set it at the current position", new Runnable() {
+            @Override public void run() { if (ready()) setMarker(false, position(), false); }
+        });
+        trimBottom = new LinearLayout(this);
+        trimBottom.setOrientation(LinearLayout.VERTICAL);
+        startStep = addMoveRow(true);
+        endStep = addMoveRow(false);
+        LinearLayout go = ltrRow(trimBottom);
+        trimButton(go, "Move to Start", "Move playback to the Start Marker", new Runnable() {
+            @Override public void run() { goTo(startMs, "Start Marker"); }
+        });
+        trimButton(go, "Move to End", "Move playback to the End Marker", new Runnable() {
+            @Override public void run() { goTo(endMs, "End Marker"); }
+        });
+        LinearLayout del = ltrRow(trimBottom);
+        trimButton(del, "Delete", "Delete the parts before the Start Marker and after the End Marker", new Runnable() {
+            @Override public void run() { cut(false); }
+        });
+        trimButton(del, "Center Delete", "Center Delete. Delete the part between the markers and join the rest",
+                new Runnable() {
+                    @Override public void run() { cut(true); }
+                });
+        trimOuter = outer;
+        placeTrimPanels();
+    }
+
+    private void placeTrimPanels() {
+        for (View v : new View[]{trimTop, trimBottom}) {
+            if (v.getParent() != null) ((android.view.ViewGroup) v.getParent()).removeView(v);
+        }
+        if (getResources().getConfiguration().screenHeightDp < 600) {
+            rootBox.addView(trimTop, rootBox.indexOfChild(toolHelp) + 1, matchWrap());
+            rootBox.addView(trimBottom, rootBox.indexOfChild(trimSliders) + 1, matchWrap());
+        } else {
+            trimOuter.addView(trimTop, 0, matchWrap());
+            trimOuter.addView(trimBottom, matchWrap());
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (trimTop != null) placeTrimPanels();
+    }
+
+    private Picker addMoveRow(final boolean isStart) {
+        final String n = isStart ? "Start Marker" : "End Marker";
+        trimBottom.addView(makeLabel(n));
+        LinearLayout row = ltrRow(trimBottom);
+        final Button left = trimButton(row, "Move Left", "", new Runnable() {
+            @Override public void run() { stepMarker(isStart, -1); }
+        });
+        final Button right = makeButton("Move Right", "", 15);
+        final Picker[] p = new Picker[1];
+        Runnable changed = new Runnable() {
+            @Override public void run() {
+                if (p[0] == null) return;
+                left.setContentDescription("Move " + n + " left by " + p[0].describe());
+                right.setContentDescription("Move " + n + " right by " + p[0].describe());
+            }
+        };
+        p[0] = new Picker(row, n, 1, 1, changed);
+        right.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { stepMarker(isStart, 1); }
+        }));
+        row.addView(right, weight());
+        changed.run();
+        return p[0];
+    }
+
+    private SeekBar addSlider(final String label, final int which) {
+        trimSliders.addView(makeLabel(label));
+        SeekBar bar = new SeekBar(this);
+        bar.setMinimumHeight(dp(48));
+        bar.setContentDescription(label);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar b, int value, boolean fromUser) {
+                if (!fromUser || timeline == null) return;
+                if (which == 0) {
+                    previewEnd = -1;
+                    seekClamped(timeline.toSource(value));
+                    updateInfo();
+                } else {
+                    setMarker(which == 1, value, true);
+                }
+            }
+
+            @Override public void onStartTrackingTouch(SeekBar b) {
+            }
+
+            @Override public void onStopTrackingTouch(SeekBar b) {
+            }
+        });
+        trimSliders.addView(bar, matchWrap());
+        return bar;
+    }
+
+    private boolean ready() {
+        if (player == null || exporting) return false;
+        if (timeline == null && duration() != UNKNOWN) {
+            timeline = new TrimTimeline(duration());
+            startMs = 0;
+            endMs = timeline.length();
+            syncSliders();
+        }
+        if (timeline == null) {
+            DetailLog.toast(DetailLog.EDIT, this, "The length is not known yet. Please wait.", Toast.LENGTH_SHORT).show();
+        }
+        return timeline != null;
+    }
+
+    private long position() {
+        long t = player.getTimeMs();
+        return tool == TRIM && timeline != null ? timeline.toEdited(t) : t;
+    }
+
+    private void followTimeline() {
+        if (player == null) return;
+        if (timeline == null) {
+            if (duration() != UNKNOWN) ready();
+            return;
+        }
+        if (player.isPlaying()) {
+            long to = timeline.jumpFrom(player.getTimeMs());
+            if (to >= 0) {
+                long now = android.os.SystemClock.uptimeMillis();
+                if (to != lastJumpTo || now - lastJumpAt > 1000) {
+                    lastJumpTo = to;
+                    lastJumpAt = now;
+                    player.seekTo(to);
+                }
+            } else if (to == -2 && !timeline.unchanged(duration())) {
+                player.pause();
+            }
+        }
+        syncSliders();
+    }
+
+    private void syncSliders() {
+        if (timeline == null) return;
+        int max = (int) timeline.length();
+        if (!player.isPlaying() || Math.abs(position() - posBar.getProgress()) >= 1000 || posBar.getMax() != max) {
+            setBar(posBar, "Playback position", max, position());
+        }
+        setBar(startBar, "Start Marker", max, startMs);
+        setBar(endBar, "End Marker", max, endMs);
+    }
+
+    private void setBar(SeekBar bar, String label, int max, long value) {
+        if (bar.getMax() != max) bar.setMax(max);
+        if (android.os.Build.VERSION.SDK_INT >= 30) bar.setStateDescription(fmt(value));
+        if (bar.getProgress() == (int) value && bar.getTag() != null) return;
+        bar.setTag(label);
+        bar.setProgress((int) value);
+        bar.setContentDescription(label + ", " + fmt(value));
+    }
+
+    private void setMarker(boolean isStart, long value, boolean fromSlider) {
+        long len = timeline.length();
+        if (isStart) startMs = Math.max(0, Math.min(value, endMs - 1));
+        else endMs = Math.min(len, Math.max(value, startMs + 1));
+        long now = isStart ? startMs : endMs;
+        previewEnd = -1;
+        seekClamped(timeline.toSource(now));
+        SeekBar bar = isStart ? startBar : endBar;
+        bar.setTag(null);
+        setBar(bar, isStart ? "Start Marker" : "End Marker", (int) len, now);
+        if (!fromSlider) announce((isStart ? "Start" : "End") + " marker at " + fmt(now));
+        updateInfo();
+    }
+
+    private void stepMarker(boolean isStart, int dir) {
+        if (!ready()) return;
+        Picker p = isStart ? startStep : endStep;
+        long old = isStart ? startMs : endMs;
+        setMarker(isStart, StepTime.move(old, p.ms(), dir, 0, timeline.length()), false);
+        if ((isStart ? startMs : endMs) == old) {
+            announce((isStart ? "Start" : "End") + " marker cannot move further, it stays at " + fmt(old));
+        }
+    }
+
+    private void goTo(long marker, String name) {
+        if (!ready()) return;
+        previewEnd = -1;
+        player.pause();
+        seekClamped(timeline.toSource(marker));
+        syncSliders();
+        announce("Playback at the " + name + ", " + fmt(marker));
+        updateInfo();
+    }
+
+    private void cut(boolean centre) {
+        if (!ready()) return;
+        if (!centre && startMs == 0 && endMs == timeline.length()) {
+            announce("Move the Start Marker or the End Marker first");
+            return;
+        }
+        if (centre && startMs <= 0 && endMs >= timeline.length()) {
+            announce("The markers cover the whole file. Move the Start Marker or the End Marker inward first");
+            return;
+        }
+        player.pause();
+        previewEnd = -1;
+        long joint = startMs;
+        long before = timeline.length();
+        if (!(centre ? timeline.remove(startMs, endMs) : timeline.keep(startMs, endMs))) {
+            announce("Nothing would be left after deleting");
+            return;
+        }
+        startMs = 0;
+        endMs = timeline.length();
+        seekClamped(timeline.toSource(centre ? joint : 0));
+        posBar.setTag(null);
+        startBar.setTag(null);
+        endBar.setTag(null);
+        syncSliders();
+        announce("Deleted " + fmt(before - endMs) + ". New length " + fmt(endMs) + ". Not saved yet");
+        updateInfo();
+    }
+
+    private void chooseTrimFps() {
+        final int[] values = {0, 60, 50, 30, 25, 24, 15};
+        final String[] names = new String[values.length];
+        int now = 0;
+        for (int i = 0; i < values.length; i++) {
+            names[i] = values[i] == 0 ? "Original" : values[i] + " frames per second";
+            if (values[i] == trimFps) now = i;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Frame rate")
+                .setSingleChoiceItems(names, now, Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        trimFps = values[which];
+                        trimFpsBtn.setText("Frame rate: " + names[which]);
+                        trimFpsBtn.setContentDescription("Frame rate of the trimmed video: " + names[which]);
+                        d.dismiss();
+                        announce("Frame rate " + names[which]);
+                    }
+                }))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void saveTrim() {
+        if (!checkReady() || !ready()) return;
+        if (timeline.unchanged(duration()) && startMs == 0 && endMs == timeline.length()) {
+            announce("Nothing was changed yet");
+            return;
+        }
+        MediaTranscoder.Job job = newJob();
+        List<long[]> parts = timeline.range(startMs, endMs);
+        long end = duration();
+        for (long[] part : parts) {
+            if (part[1] >= end) part[1] = Long.MAX_VALUE;
+            job.clips.add(clip(uri, part[0], part[1] == Long.MAX_VALUE ? -1 : part[1]));
+        }
+        if (job.clips.isEmpty()) {
+            announce("Nothing would be saved");
+            return;
+        }
+        trimExpectedMs = endMs - startMs;
+        job.exactSound = true;
+        job.audioRate = 48000;
+        if (isVideoFile()) job.maxFps = trimFps;
+        if (isVideoFile()) job.fixedLengthUs = trimExpectedMs * 1000L;
+        chooseTrimFormat(job, parts);
+    }
+
+    private void addMarkerSettings(LinearLayout root, final Group g, final boolean isStart) {
+        String n = g.name + " Marker";
+
+        LinearLayout nudge = new LinearLayout(this);
+        nudge.setOrientation(LinearLayout.HORIZONTAL);
+        Button back = makeButton(n + " Back", "Move the " + n + " backward by the selected time", 16);
+        Button fwd = makeButton(n + " Forward", "Move the " + n + " forward by the selected time", 16);
+        nudge.addView(back, weight());
+        nudge.addView(fwd, weight());
+        root.addView(nudge, matchWrap());
+        back.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { nudgeMarker(isStart, -1); }
+        }));
+        fwd.setOnClickListener(Tap.w(new View.OnClickListener() {
+            @Override public void onClick(View v) { nudgeMarker(isStart, 1); }
+        }));
+
+        root.addView(makeLabel(n + " step: choose the unit, then the amount"));
+        LinearLayout pick = new LinearLayout(this);
+        pick.setOrientation(LinearLayout.VERTICAL);
+        root.addView(pick, matchWrap());
+        g.picker = new Picker(pick, n, 2, 100, null);
+    }
+
+    private void startPlayer() {
+        try {
+            player = new FmPlayer(this);
+            player.setListener(new FmPlayer.Listener() {
+                @Override public void onPrepared(long lengthMs) {
+                    boolean v = player != null && player.hasVideo();
+                    hasVideo = v;
+                    isVideoKnown = true;
+                    videoView.setVisibility(v ? View.VISIBLE : View.GONE);
+                    updateTypeButtons();
+                }
+
+                @Override public void onPlayingChanged(boolean playing) {
+                    PlayerControls.setPlaying(playBtn, playing);
+                }
+
+                @Override public void onEnded() {
+                    PlayerControls.setPlaying(playBtn, false);
+                }
+
+                @Override public void onError(String message) {
+                    Logger.log("Media Studio player error: " + message);
+                    DetailLog.toast(DetailLog.EDIT, StudioEditorActivity.this,
+                            "Cannot play this file: " + message, Toast.LENGTH_LONG).show();
+                }
+
+                @Override public void onMessage(String message) {
+                    info.announceForAccessibility(message);
+                    updateInfo();
+                }
+
+                @Override public void onVideoSize(int width, int height) {
+                    videoView.setVideoSize(width, height);
+                }
+
+                @Override public void onSubtitle(String textOrNull) {
+                }
+
+                @Override public void onTracksChanged() {
+                }
+            });
+            videoView.setSurfaceListener(new FmVideoLayout.SurfaceListener() {
+                @Override public void surfaceReady(Surface s) {
+                    if (player != null) player.setSurface(s);
+                }
+
+                @Override public void surfaceGone() {
+                    if (player != null) player.setSurface(null);
+                }
+            });
+            player.open(uri, 0);
+            player.play();
+        } catch (Throwable t) {
+            Logger.log("Media Studio player init error", t);
+            DetailLog.toast(DetailLog.EDIT, this, "Player could not start", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private long duration() {
+        if (player == null) return UNKNOWN;
+        long d = player.getLengthMs();
+        return d > 0 ? d : UNKNOWN;
+    }
+
+    private long seekClamped(long ms) {
+        if (player == null) return 0;
+        long dur = duration();
+        if (ms < 0) ms = 0;
+        if (dur != UNKNOWN && ms > dur) ms = dur;
+        player.seekTo(ms);
+        return ms;
+    }
+
+    private void moveBy(long delta, String what) {
+        if (player == null) return;
+        previewEnd = -1;
+        long to;
+        if (tool == TRIM && timeline != null) {
+            to = Math.max(0, Math.min(timeline.length(), position() + delta));
+            seekClamped(timeline.toSource(to));
+        } else {
+            to = seekClamped(player.getTimeMs() + delta);
+        }
+        announce(what + ", position " + fmt(to));
+        updateInfo();
+    }
+
+    private void customMove(int dir) {
+        Group g = useStart.isChecked() ? startG : endG;
+        long step = g.step();
+        moveBy(dir * step, (dir < 0 ? "Custom back " : "Custom forward ") + g.describe());
+    }
+
+    private void nudgeMarker(boolean isStart, int dir) {
+        if (player == null) return;
+        Group g = isStart ? startG : endG;
+        long dur = duration();
+        if (dur == UNKNOWN) {
+            announce("The length is not known yet. Please wait.");
+            return;
+        }
+        long cur = isStart ? (startMs < 0 ? 0 : startMs) : (endMs < 0 ? dur : endMs);
+        long min = !isStart && startMs >= 0 ? Math.min(dur, startMs + 1) : 0;
+        long max = isStart && endMs >= 0 ? Math.max(0, endMs - 1) : dur;
+        long v = StepTime.move(cur, g.step(), dir, min, max);
+        if (isStart) startMs = v; else endMs = v;
+        previewEnd = -1;
+        seekClamped(v);
+        announce(g.name + (v == cur ? " marker cannot move further, it stays at " : " marker moved to ") + fmt(v));
+        updateInfo();
+    }
+
+    private void doPreview() {
+        DetailLog.add(DetailLog.EDIT, "Preview selected" + " (start marker ms: " + startMs + ", end marker ms: " + endMs + ", -1 means not set)");
+        if (player == null) return;
+        long s = startMs >= 0 ? startMs : 0;
+        long e = endMs;
+        if (e >= 0 && e <= s) {
+            DetailLog.toast(DetailLog.EDIT, this, "The End Marker must be after the Start Marker", Toast.LENGTH_LONG).show();
+            return;
+        }
+        seekClamped(tool == TRIM && timeline != null ? timeline.toSource(s) : s);
+        previewEnd = e;
+        player.play();
+        announce("Preview started from " + fmt(s));
+    }
+
+    private String fmt(long ms) {
+        if (ms < 0) ms = 0;
+        long h = ms / 3600000L;
+        long m = (ms % 3600000L) / 60000L;
+        long s = (ms % 60000L) / 1000L;
+        long milli = ms % 1000L;
+        if (h > 0) return String.format(Locale.US, "%d:%02d:%02d.%03d", h, m, s, milli);
+        return String.format(Locale.US, "%d:%02d.%03d", m, s, milli);
+    }
+
+    private void announce(String text) {
+        DetailLog.add(DetailLog.EDIT, text);
+        try {
+            info.announceForAccessibility(text);
+        } catch (Throwable ignored) {
+        }
+        DetailLog.toast(DetailLog.EDIT, this, text, Toast.LENGTH_SHORT).show();
+    }
+
+    private void announceLong(String text) {
+        DetailLog.add(DetailLog.EDIT, text);
+        new AlertDialog.Builder(this).setTitle("Could not save").setMessage(text)
+                .setPositiveButton("Close", null).show();
+    }
+
+    private void updateInfo() {
+        if (player == null || info == null) return;
+        long dur = tool == TRIM && timeline != null ? timeline.length() : duration();
+        String d = (dur == UNKNOWN) ? "unknown" : fmt(dur);
+        if (sizeText == null) {
+            long bytes = sourceSize();
+            sizeText = bytes > 0 ? " File size: " + Util.humanSize(bytes) + "." : "";
+        }
+        String s = "Position " + fmt(position()) + " of " + d
+                + ". Start marker: " + (startMs >= 0 ? fmt(startMs) : "not set")
+                + ". End marker: " + (endMs >= 0 ? fmt(endMs) : "not set") + "." + sizeText;
+        if (!s.equals(lastInfo)) {
+            lastInfo = s;
+            info.setText(s);
+        }
+    }
+
+    private String displayName(Uri u) {
+        try {
+            if ("content".equals(u.getScheme())) {
+                Cursor c = getContentResolver().query(u, null, null, null, null);
+                if (c != null) {
+                    try {
+                        int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        if (idx >= 0 && c.moveToFirst()) {
+                            String n = c.getString(idx);
+                            if (n != null) return n;
+                        }
+                    } finally {
+                        c.close();
+                    }
+                }
+            }
+            String last = u.getLastPathSegment();
+            if (last != null) return last;
+        } catch (Throwable ignored) {
+        }
+        return "media";
+    }
+
+    private boolean isVideoFile() {
+        if (isVideoKnown) return hasVideo;
+        return Util.VIDEO.contains(Util.ext(fileName));
+    }
+
+    private MediaTranscoder.Clip clip(Uri u, long fromMs, long toMs) {
+        return new MediaTranscoder.Clip(u, fromMs > 0 ? fromMs * 1000L : 0, toMs >= 0 ? toMs * 1000L : -1);
+    }
+
+    private MediaTranscoder.Job newJob() {
+        MediaTranscoder.Job j = new MediaTranscoder.Job();
+        j.video = isVideoFile();
+        j.audio = true;
+        return j;
+    }
+
+    private boolean checkReady() {
+        if (player == null) return false;
+        if (exporting) {
+            DetailLog.toast(DetailLog.EDIT, this, "Please wait, another edit is running", Toast.LENGTH_LONG).show();
+            return false;
+        }
+        return true;
+    }
+
+    private void doTrim() {
+        DetailLog.add(DetailLog.EDIT, "Trim selected" + " (start marker ms: " + startMs + ", end marker ms: " + endMs + ", -1 means not set)");
+        if (!checkReady()) return;
+        if (startMs < 0 && endMs < 0) {
+            DetailLog.toast(DetailLog.EDIT, this, "Set the Start Marker and/or the End Marker first", Toast.LENGTH_LONG).show();
+            return;
+        }
+        long s = startMs >= 0 ? startMs : 0;
+        long e = endMs;
+        if (e >= 0 && e <= s) {
+            DetailLog.toast(DetailLog.EDIT, this, "The End Marker must be after the Start Marker", Toast.LENGTH_LONG).show();
+            return;
+        }
+        MediaTranscoder.Job job = newJob();
+        job.clips.add(clip(uri, s, e));
+        askNameAndTranscode("_trimmed", job);
+    }
+
+    private void stepPicture(int dir) {
+        if (player == null || !player.hasVideo()) return;
+        previewEnd = -1;
+        final TrimTimeline edits = tool == TRIM ? timeline : null;
+        player.setFrameFilter(edits == null ? null : new FmPlayer.FrameFilter() {
+            @Override public boolean kept(long us) {
+                return edits.keptUs(us);
+            }
+        });
+        player.stepFrame(dir);
+    }
+
+    private void updateTypeButtons() {
+        boolean video = isVideoFile();
+        fadeBtn.setVisibility(View.VISIBLE);
+        frameRow.setVisibility(View.GONE);
+        joinBtn.setVisibility(View.VISIBLE);
+        joinBtn.setText(video ? "Join with other videos" : "Join with other audio files");
+        joinBtn.setContentDescription(joinBtn.getText());
+        showTool();
+    }
+
+    private static void show(View v, boolean visible) {
+        v.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
+    private static boolean onlyVideo(int t) {
+        return t == MUTE || t == EXTRACT;
+    }
+
+    private String forKind(String text) {
+        return isVideoFile() ? text : text.replace("videos", "audio files").replace("video", "audio");
+    }
+
+    private void showTool() {
+        boolean video = isVideoFile();
+        if (!video && onlyVideo(tool)) tool = MENU;
+        boolean menu = tool == MENU;
+        boolean markers = !menu && tool != JOIN && !(tool == COMPRESS && !video);
+        show(backBtn, !menu);
+        show(toolHeading, !menu);
+        show(toolHelp, !menu);
+        toolHeading.setText(forKind(TOOL_NAMES[tool]));
+        toolHelp.setText(tool == COMPRESS && !video
+                ? "Press the button to make a smaller file. The whole audio is used." : forKind(TOOL_HELP[tool]));
+        show(menuBox, menu);
+        ((TextView) menuBox.getChildAt(0)).setText(video ? "Video editing tools" : "Audio editing tools");
+        for (int i = TRIM; i <= COMPRESS; i++) {
+            Button b = (Button) menuBox.getChildAt(i);
+            b.setText(forKind(TOOL_NAMES[i]));
+            b.setContentDescription(b.getText());
+            show(b, video || !onlyVideo(i));
+        }
+        show(rewBtn, !menu && tool != JOIN);
+        show(fwdBtn, !menu && tool != JOIN);
+        show(frameRow, false);
+        show(fineBtn, markers && tool != TRIM);
+        fineBtn.setText(fineOpen ? "Hide fine marker settings" : "Fine marker settings");
+        fineBtn.setContentDescription(fineBtn.getText());
+        show(customRow, markers && fineOpen);
+        show(customLabel, markers && fineOpen);
+        show(customChoice, markers && fineOpen);
+        show(markerBox, markers && fineOpen);
+        show(bottomBar, markers && tool != TRIM);
+        show(trimTop, tool == TRIM);
+        show(trimFpsBtn, tool == TRIM && isVideoFile());
+        show(trimBottom, tool == TRIM);
+        show(trimSliders, tool == TRIM);
+        show(editHeading, false);
+        show(trimBtn, false);
+        show(autoTrimBtn, false);
+        show(previewBtn, markers);
+        show(clearBtn, markers);
+        show(fadeBtn, tool == FADE);
+        show(joinBtn, tool == JOIN);
+    }
+
+    private void toolFinished() {
+        if (isFinishing()) return;
+        markerTool = MENU;
+        openTool(MENU);
+    }
+
+    private void openTool(int which) {
+        if (player != null) player.pause();
+        int[] own = {SPEED, VOLUME, MUTE, EXTRACT, COMPRESS, FADE, JOIN};
+        for (int i = 0; i < own.length; i++) {
+            if (which == own[i]) {
+                startActivity(new Intent(this, MediaToolsActivity.class).putExtra("tool", i)
+                        .setData(uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                return;
+            }
+        }
+        previewEnd = -1;
+        if (which != MENU && which != markerTool) {
+            startMs = -1;
+            endMs = -1;
+            markerTool = which;
+        }
+        tool = which;
+        timeline = null;
+        if (player != null) player.setExactSeek(which == TRIM);
+        if (which == TRIM) {
+            startMs = -1;
+            endMs = -1;
+        }
+        fineOpen = false;
+        showTool();
+        updateInfo();
+        scroller.scrollTo(0, 0);
+        final View first = which == MENU ? menuBox.getChildAt(0) : toolHeading;
+        first.postDelayed(new Runnable() {
+            @Override public void run() {
+                first.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED);
+            }
+        }, 200);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (menuBox != null && tool != MENU) {
+            openTool(MENU);
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    private AudioShrinker.Options rangeOptions() {
+        AudioShrinker.Options o = new AudioShrinker.Options();
+        if (startMs > 0) o.startUs = startMs * 1000L;
+        if (endMs >= 0) o.endUs = endMs * 1000L;
+        long d = duration();
+        if (d != UNKNOWN && d > 0) o.totalUs = d * 1000L;
+        return o;
+    }
+
+    private String markersNote() {
+        String n = (startMs >= 0 || endMs >= 0)
+                ? "Only the part between the markers is saved." : "The whole file is saved.";
+        if (isVideoFile() && (startMs >= 0 || endMs >= 0)) {
+            n += " In a video the cut starts at the nearest earlier key picture, so it can begin a moment before the marker.";
+        }
+        return n;
+    }
+
+    private void saveVideoWithSoundEffects(String suffix, final AudioShrinker.Options o) {
+        askNameAndRun(suffix, ".mp4", new OutStarter() {
+            @Override public void start(File out) {
+                long size = sourceSize();
+                File dir = out.getParentFile();
+                long free = dir != null ? dir.getUsableSpace() : 0;
+                if (free > 0 && size > free) {
+                    announceLong("Not enough free space. " + Util.humanSize(size) + " is needed and "
+                            + Util.humanSize(free) + " is free.");
+                    return;
+                }
+                runAudioShrink(out, 48000, 128000, false, false, o, true, new Runnable() {
+                    @Override public void run() {
+                        new AlertDialog.Builder(StudioEditorActivity.this)
+                                .setTitle("Could not create the video")
+                                .setMessage("Either this video has no sound, or its format cannot be saved this way on this "
+                                        + "phone (some formats, like WebM or MKV). "
+                                        + "Details are in the log file in the Documents folder.")
+                                .setPositiveButton("Close", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void saveSoundEffects(String suffix, AudioShrinker.Options o) {
+        if (isVideoFile()) saveVideoWithSoundEffects(suffix, o);
+        else saveAudioWithEffects(suffix, o);
+    }
+
+    private void saveAudioWithEffects(String suffix, final AudioShrinker.Options o) {
+        askNameAndRun(suffix, ".m4a", new OutStarter() {
+            @Override public void start(File out) {
+                runAudioShrink(out, 48000, 128000, false, false, o, new Runnable() {
+                    @Override public void run() {
+                        new AlertDialog.Builder(StudioEditorActivity.this)
+                                .setTitle("Could not create the file")
+                                .setMessage("This edit could not be done on this phone. Details are in the log file "
+                                        + "in the Documents folder.")
+                                .setPositiveButton("Close", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    private void doFade() {
+        DetailLog.add(DetailLog.EDIT, "Fade selected" + " (start marker ms: " + startMs + ", end marker ms: " + endMs + ", -1 means not set)");
+        if (!checkReady()) return;
+        final String[] labels = {"Fade in, 1 second", "Fade in, 3 seconds", "Fade out, 1 second", "Fade out, 3 seconds",
+                "Fade in and fade out, 2 seconds", "Fade in and fade out, 5 seconds"};
+        final long[] fin = {1000, 3000, 0, 0, 2000, 5000};
+        final long[] fout = {0, 0, 1000, 3000, 2000, 5000};
+        new AlertDialog.Builder(this)
+                .setTitle("Fade")
+                .setMessage(markersNote())
+                .setItems(labels, Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int which) {
+                        AudioShrinker.Options o = rangeOptions();
+                        long length = (o.endUs >= 0 ? o.endUs : o.totalUs) - Math.max(0, o.startUs);
+                        if (fout[which] > 0 && length <= 0) {
+                            DetailLog.toast(DetailLog.EDIT, StudioEditorActivity.this,
+                                    "The length of this file is not known yet. Wait a moment and try again.",
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        o.fadeInUs = fin[which] * 1000L;
+                        o.fadeOutUs = fout[which] * 1000L;
+                        saveSoundEffects("_fade", o);
+                    }
+                }))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private static final int REQ_JOIN = 5501;
+
+    private void doJoin() {
+        DetailLog.add(DetailLog.EDIT, "Join selected" + " (start marker ms: " + startMs + ", end marker ms: " + endMs + ", -1 means not set)");
+        if (!checkReady()) return;
+        Intent i = new Intent(this, StudioListActivity.class);
+        i.putExtra("type", isVideoFile() ? "video" : "audio");
+        i.putExtra(StudioListActivity.EXTRA_PICK, true);
+        startActivityForResult(i, REQ_JOIN);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_JOIN || resultCode != RESULT_OK || data == null) return;
+        final List<Uri> picked = new ArrayList<Uri>();
+        ArrayList<String> paths = data.getStringArrayListExtra(StudioListActivity.EXTRA_PATHS);
+        if (paths != null) {
+            for (String p : paths) picked.add(Uri.fromFile(new File(p)));
+        }
+        if (picked.isEmpty()) return;
+        StringBuilder sb = new StringBuilder("The files will be joined in this order:\n1. " + fileName);
+        for (int i = 0; i < picked.size(); i++) sb.append("\n").append(i + 2).append(". ").append(displayName(picked.get(i)));
+        final boolean video = isVideoFile();
+        if (video) sb.append("\n\nThe new video has the picture size of the first one. A video of another shape gets "
+                + "black borders.");
+        new AlertDialog.Builder(this)
+                .setTitle("Join " + (picked.size() + 1) + (video ? " videos" : " audio files"))
+                .setMessage(sb.toString())
+                .setPositiveButton("Join", Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        MediaTranscoder.Job job = new MediaTranscoder.Job();
+                        job.video = video;
+                        job.audio = true;
+                        job.clips.add(clip(uri, 0, -1));
+                        for (Uri u : picked) job.clips.add(clip(u, 0, -1));
+                        askNameAndTranscode("_joined", job);
+                    }
+                }))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private AtomicBoolean shrinkCancel;
+
+    private void runAudioShrink(final File out, final int rate, final int bitrate,
+                                final boolean mono, final boolean opus, final Runnable fallback) {
+        runAudioShrink(out, rate, bitrate, mono, opus, null, fallback);
+    }
+
+    private void runAudioShrink(final File out, final int rate, final int bitrate,
+                                final boolean mono, final boolean opus, final AudioShrinker.Options opts,
+                                final Runnable fallback) {
+        runAudioShrink(out, rate, bitrate, mono, opus, opts, false, fallback);
+    }
+
+    private void runAudioShrink(final File out, final int rate, final int bitrate,
+                                final boolean mono, final boolean opus, final AudioShrinker.Options opts,
+                                final boolean videoMode, final Runnable fallback) {
+        if (player != null) player.pause();
+        previewEnd = -1;
+        exporting = true;
+        final long srcSize = sourceSize();
+        final AtomicBoolean cancel = new AtomicBoolean(false);
+        shrinkCancel = cancel;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        Logger.log("Media Studio audio shrink start: " + out.getAbsolutePath()
+                + " rate=" + rate + " bitrate=" + bitrate + (opus ? " (Opus in OGG)" : " (AAC)"));
+
+        progressDlg = new AlertDialog.Builder(this)
+                .setTitle("Please wait")
+                .setMessage("Processing, 0 percent done")
+                .setCancelable(false)
+                .setNegativeButton("Cancel", Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        cancel.set(true);
+                        finishExport();
+                        DetailLog.toast(DetailLog.EDIT, StudioEditorActivity.this, "Cancelled", Toast.LENGTH_SHORT).show();
+                    }
+                }))
+                .create();
+        progressDlg.show();
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final long began = DetailLog.begin(DetailLog.EDIT, "Audio export " + out.getName()
+                        + " (sample rate " + rate + ", bit rate " + bitrate + ", mono " + mono + ")");
+                Throwable err = null;
+                try {
+                    AudioShrinker.Progress prog = new AudioShrinker.Progress() {
+                        @Override public void onProgress(final int p) {
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    if (progressDlg != null && !cancel.get()) {
+                                        progressDlg.setMessage("Processing, " + (videoMode ? p * 6 / 10 : p) + " percent done");
+                                    }
+                                }
+                            });
+                        }
+                    };
+                    if (videoMode && opts != null) {
+                        File tmpAudio = new File(getCacheDir(), "studio_audio_" + System.currentTimeMillis() + ".m4a");
+                        try {
+                            long aligned = VideoRemux.keyFrameBefore(StudioEditorActivity.this, uri, opts.startUs);
+                            AudioShrinker.Options o2 = new AudioShrinker.Options();
+                            o2.gain = opts.gain;
+                            o2.fadeInUs = opts.fadeInUs;
+                            o2.fadeOutUs = opts.fadeOutUs;
+                            o2.endUs = opts.endUs;
+                            o2.totalUs = opts.totalUs;
+                            o2.startUs = aligned > 0 ? aligned : -1;
+                            AudioShrinker.process(StudioEditorActivity.this, uri, tmpAudio, rate, bitrate, mono, o2,
+                                    cancel, prog);
+                            if (!cancel.get()) {
+                                VideoRemux.mux(StudioEditorActivity.this, uri, tmpAudio, out, aligned, opts.endUs, cancel,
+                                        new VideoRemux.Progress() {
+                                            @Override public void onProgress(final int p) {
+                                                runOnUiThread(new Runnable() {
+                                                    @Override public void run() {
+                                                        if (progressDlg != null && !cancel.get()) {
+                                                            progressDlg.setMessage("Processing, " + (60 + p * 4 / 10)
+                                                                    + " percent done");
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        });
+                            }
+                        } finally {
+                            tmpAudio.delete();
+                        }
+                    } else if (opts != null) {
+                        AudioShrinker.process(StudioEditorActivity.this, uri, out, rate, bitrate, mono, opts, cancel, prog);
+                    } else if (opus) {
+                        AudioShrinker.runOpus(StudioEditorActivity.this, uri, out, rate, bitrate, cancel, prog);
+                    } else {
+                        AudioShrinker.run(StudioEditorActivity.this, uri, out, rate, bitrate, mono, cancel, prog);
+                    }
+                } catch (Throwable e) {
+                    err = e;
+                }
+                final Throwable fe = err;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (cancel.get()) {
+                            out.delete();
+                            DetailLog.cancelled(DetailLog.EDIT, "Audio export " + out.getName(), began);
+                            return;
+                        }
+                        if (fe == null) {
+                            DetailLog.worked(DetailLog.EDIT, "Audio export " + out.getName(), began);
+                            finishExport();
+                            exportDone(out, srcSize);
+                        } else {
+                            DetailLog.failed(DetailLog.EDIT, "Audio export " + out.getName(), began, String.valueOf(fe));
+                            Logger.log("Media Studio audio shrink failed" + (opus ? "" : ", using the older method"), fe);
+                            finishExport();
+                            out.delete();
+                            fallback.run();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private String baseName() {
+        String n = fileName;
+        int i = n.lastIndexOf('.');
+        if (i > 0) n = n.substring(0, i);
+        return n.replaceAll("[\\\\/:*?\"<>|]", "_");
+    }
+
+    private void askNameAndTranscode(String suffix, final MediaTranscoder.Job job) {
+        askNameAndRun(suffix, new OutStarter() {
+            @Override public void start(File out) {
+                runTranscode(job, out);
+            }
+        });
+    }
+
+    private interface OutStarter {
+        void start(File out);
+    }
+
+    private void askNameAndRun(String suffix, final OutStarter starter) {
+        askNameAndRun(suffix, isVideoFile() ? ".mp4" : ".m4a", starter);
+    }
+
+    private void askNameAndRun(String suffix, final String ext, final OutStarter starter) {
+        final EditText et = new EditText(this);
+        et.setText(baseName() + suffix);
+        et.setHint("Name of the new file");
+        et.setSelectAllOnFocus(true);
+        final AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("Save as a new file")
+                .setMessage("Name of the new file (" + ext + " is added automatically). "
+                        + "Your original file stays untouched." + roomNote())
+                .setView(et)
+                .setPositiveButton("Save", Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        String name = et.getText().toString().trim().replaceAll("[\\\\/:*?\"<>|]", "_");
+                        if (name.length() == 0) name = baseName() + "_edited";
+                        File dir = Util.toolFolder(tool == TRIM ? "Trim" : "Media Studio");
+                        if (!dir.exists()) dir.mkdirs();
+                        File out = Util.uniqueFile(dir, name + ext);
+                        DetailLog.add(DetailLog.EDIT, "New file name chosen: " + out.getName());
+                        starter.start(out);
+                    }
+                }))
+                .setNegativeButton("Cancel", null)
+                .create();
+        dlg.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        dlg.show();
+    }
+
+    private String roomNote() {
+        StringBuilder b = new StringBuilder();
+        long size = sourceSize();
+        if (size > 0) b.append("\nOriginal file size: ").append(Util.humanSize(size)).append('.');
+        long free = Util.internalRoot().getUsableSpace();
+        if (free > 0) b.append("\nFree space: ").append(Util.humanSize(free)).append('.');
+        return b.toString();
+    }
+
+    private void runTranscode(final MediaTranscoder.Job job, final File out) {
+        DetailLog.add(DetailLog.EDIT, "Saving new file: " + out.getName() + " (size limit " + job.maxShortSide + ", picture " + job.video
+                + ", sound " + job.audio + ", files used " + job.clips.size() + ")");
+        if (player != null) player.pause();
+        previewEnd = -1;
+        exporting = true;
+        final AtomicBoolean cancel = new AtomicBoolean(false);
+        shrinkCancel = cancel;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        final long srcSize = sourceSize();
+        Logger.log("Media Studio export start: " + out.getAbsolutePath());
+
+        progressDlg = new AlertDialog.Builder(this)
+                .setTitle("Please wait")
+                .setMessage("Processing, 0 percent done")
+                .setCancelable(false)
+                .setNegativeButton("Cancel", Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        cancel.set(true);
+                        finishExport();
+                        DetailLog.toast(DetailLog.EDIT, StudioEditorActivity.this, "Cancelled", Toast.LENGTH_SHORT).show();
+                    }
+                }))
+                .create();
+        progressDlg.show();
+
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final long began = DetailLog.begin(DetailLog.EDIT, "Video export " + out.getName());
+                Throwable err = null;
+                boolean smaller = false;
+                MediaTranscoder.Progress shown = new MediaTranscoder.Progress() {
+                    private int spoken = 0;
+
+                    @Override public void onProgress(final int p) {
+                        final boolean say = p / 25 > spoken;
+                        if (say) spoken = p / 25;
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                if (progressDlg != null && !cancel.get()) {
+                                    progressDlg.setMessage("Processing, " + p + " percent done");
+                                    if (say && progressDlg.getWindow() != null) {
+                                        progressDlg.getWindow().getDecorView()
+                                                .announceForAccessibility(p + " percent done");
+                                    }
+                                }
+                            }
+                        });
+                    }
+                };
+                try {
+                    MediaTranscoder.run(StudioEditorActivity.this, job, out, cancel, shown);
+                } catch (RuntimeException e) {
+                    if (job.video && !cancel.get() && (job.maxShortSide == 0 || job.maxShortSide > 720)) {
+                        Logger.log("Media Studio export failed, trying a smaller picture", e);
+                        out.delete();
+                        job.maxShortSide = 720;
+                        smaller = true;
+                        try {
+                            MediaTranscoder.run(StudioEditorActivity.this, job, out, cancel, shown);
+                        } catch (Throwable again) {
+                            err = again;
+                        }
+                    } else {
+                        err = e;
+                    }
+                } catch (Throwable e) {
+                    err = e;
+                }
+                if (err == null && job.exactSound && !cancel.get()) {
+                    try {
+                        int delay = com.wajeeh.fmedit.AacDelay.of(job);
+                        if (delay < 0) Logger.log("Trim: the encoder silence could not be measured");
+                        try {
+                            untouchedCopy().delete();
+                            if (getCacheDir().getUsableSpace() > out.length() * 2) copyFile(out, untouchedCopy());
+                        } catch (IOException e) {
+                            untouchedCopy().delete();
+                            Logger.log("Trim: no spare copy for a second try", e);
+                        }
+                        Mp4Length.set(out, trimExpectedMs * 1000L, delay);
+                        DetailLog.add(DetailLog.EDIT, "Trim exact length set: " + SplitPlan.breakdown(
+                                trimExpectedMs * 1000L));
+                    } catch (Throwable t) {
+                        Logger.log("Trim: exact length could not be set", t);
+                    }
+                }
+                File result = out;
+                String videoNote = null;
+                if (err == null && job.exactSound && isVideoFile() && job.audio && job.madeSoundEncoder() != null
+                        && !cancel.get()) {
+                    videoNote = checkVideoSound(job, out, cancel);
+                }
+                if (err == null && job.exactSound && !isVideoFile() && !cancel.get()) {
+                    try {
+                        result = checkTrimmed(job, out, cancel);
+                    } catch (Throwable t) {
+                        Logger.log("Trim: the saved length could not be confirmed", t);
+                        err = t;
+                    }
+                }
+                untouchedCopy().delete();
+                final File saved = result;
+                final String note = videoNote;
+                final boolean madeSmaller = smaller;
+                final Throwable fe = err;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (cancel.get()) {
+                            out.delete();
+                            saved.delete();
+                            DetailLog.cancelled(DetailLog.EDIT, "Video export " + out.getName(), began);
+                            return;
+                        }
+                        if (fe == null) {
+                            DetailLog.worked(DetailLog.EDIT, "Video export " + out.getName(), began);
+                        } else {
+                            DetailLog.failed(DetailLog.EDIT, "Video export " + out.getName(), began, String.valueOf(fe));
+                        }
+                        if (isFinishing()) {
+                            if (fe != null) out.delete();
+                            return;
+                        }
+                        finishExport();
+                        if (fe == null) {
+                            exportDone(saved, srcSize);
+                            if (note != null) askKeepInexact(saved, note);
+                            if (!saved.equals(out)) {
+                                announceLong("This phone could not make an M4A of exactly the selected time, "
+                                        + "so it was saved as WAV instead." + (wavKeptRealLength
+                                        ? " The file's real length differs from the selected time; see the log." : ""));
+                            }
+                            if (madeSmaller) {
+                                DetailLog.toast(DetailLog.EDIT, StudioEditorActivity.this,
+                                        "This phone could not save the full size, so the picture was saved smaller (720p "
+                                                + "at most).", Toast.LENGTH_LONG).show();
+                            }
+                        } else {
+                            out.delete();
+                            Logger.log("Media Studio export error", fe);
+                            new AlertDialog.Builder(StudioEditorActivity.this)
+                                    .setTitle("Could not save")
+                                    .setMessage((fe instanceof MediaTranscoder.NoSpaceException ? fe.getMessage()
+                                            : "This edit failed: " + (fe.getMessage() != null ? fe.getMessage()
+                                            : "this phone could not process the file") + ".")
+                                            + " Details are in the log file in the Documents folder.")
+                                    .setPositiveButton("Close", null)
+                                    .show();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void finishExport() {
+        exporting = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        try {
+            if (progressDlg != null) progressDlg.dismiss();
+        } catch (Throwable ignored) {
+        }
+        progressDlg = null;
+    }
+
+    private long sourceSize() {
+        try {
+            if ("file".equals(uri.getScheme())) return new File(uri.getPath()).length();
+            Cursor c = getContentResolver().query(uri, null, null, null, null);
+            if (c != null) {
+                try {
+                    int idx = c.getColumnIndex(OpenableColumns.SIZE);
+                    if (idx >= 0 && c.moveToFirst()) return c.getLong(idx);
+                } finally {
+                    c.close();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private String savedLength(File f) {
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(f.getAbsolutePath());
+            return fmt(Long.parseLong(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)));
+        } catch (Throwable t) {
+            Logger.log("Trim: length of the saved file could not be read", t);
+            return "could not be read";
+        } finally {
+            try {
+                r.release();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void chooseTrimFormat(final MediaTranscoder.Job job, final List<long[]> parts) {
+        if (isVideoFile()) {
+            askNameAndTranscode("_trimmed", job);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Save the sound as")
+                .setItems(new String[]{"WAV: exact length, large file", "M4A: small file, exact length"},
+                        Tap.w(new DialogInterface.OnClickListener() {
+                            @Override public void onClick(DialogInterface d, int which) {
+                                if (which == 1) {
+                                    askNameAndTranscode("_trimmed", job);
+                                    return;
+                                }
+                                askNameAndRun("_trimmed", ".wav", new OutStarter() {
+                                    @Override public void start(File out) {
+                                        runWav(parts, out);
+                                    }
+                                });
+                            }
+                        }))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private long[] decodedSize(File sound, AtomicBoolean cancel) throws Exception {
+        List<long[]> all = new java.util.ArrayList<long[]>();
+        all.add(new long[]{0, Long.MAX_VALUE});
+        File check = new File(getCacheDir(), "trim_check.wav");
+        try {
+            com.wajeeh.fmedit.WavTrim.run(this, android.net.Uri.fromFile(sound), all, check, cancel,
+                    new MediaTranscoder.Progress() {
+                        @Override public void onProgress(int p) {
+                        }
+                    });
+            return WavParts.info(check);
+        } finally {
+            check.delete();
+        }
+    }
+
+    private File untouchedCopy() {
+        return new File(getCacheDir(), "trim_untouched.m4a");
+    }
+
+    private static void copyFile(File from, File to) throws IOException {
+        java.io.InputStream in = new java.io.FileInputStream(from);
+        try {
+            FileOutputStream os = new FileOutputStream(to);
+            try {
+                byte[] buf = new byte[65536];
+                for (int n; (n = in.read(buf)) > 0; ) os.write(buf, 0, n);
+            } finally {
+                os.close();
+            }
+        } finally {
+            in.close();
+        }
+    }
+
+    private String checkVideoSound(MediaTranscoder.Job job, File video, AtomicBoolean cancel) {
+        File untouched = untouchedCopy(), first = new File(getCacheDir(), "trim_first.mp4");
+        try {
+            long[] i = decodedSize(video, cancel);
+            int delay = com.wajeeh.fmedit.AacDelay.of(job);
+            double wanted = trimExpectedMs * i[0] / 1000.0;
+            Logger.log("Trim video check on " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+                    + ", Android " + android.os.Build.VERSION.RELEASE + ": encoder delay " + delay
+                    + ", sample rate " + i[0] + ", wanted " + wanted + " samples, got " + i[2]
+                    + ", extra (padding) " + (i[2] - wanted));
+            if (i[2] * 1000 == trimExpectedMs * i[0]) return null;
+            if (delay >= 0 && untouched.exists() && getCacheDir().getUsableSpace() > video.length() * 2) {
+                copyFile(video, first);
+                boolean better = false;
+                try {
+                    copyFile(untouched, video);
+                    Mp4Length.setGapless(video, trimExpectedMs * 1000L, delay);
+                    long[] again = decodedSize(video, cancel);
+                    Logger.log("Trim video second check: " + again[2] + " samples");
+                    better = again[2] * 1000 == trimExpectedMs * again[0];
+                } finally {
+                    if (!better) copyFile(first, video);
+                }
+                if (better) return null;
+            }
+            return "The sound of this video is " + Math.round(i[2] - wanted) + " samples ("
+                    + String.format(java.util.Locale.US, "%.2f", (i[2] - wanted) * 1000 / i[0])
+                    + " milliseconds) longer or shorter than the selected time. A minus sign means shorter.";
+        } catch (Exception e) {
+            Logger.log("Trim: the saved video could not be checked", e);
+            return "The length of the sound in this video could not be checked on this phone.";
+        } finally {
+            untouched.delete();
+            first.delete();
+        }
+    }
+
+    private void askKeepInexact(final File file, String note) {
+        new AlertDialog.Builder(this)
+                .setTitle("The length is not confirmed exact")
+                .setMessage(note + " Do you want to keep the saved file?")
+                .setCancelable(false)
+                .setPositiveButton("Keep", null)
+                .setNegativeButton("Delete", Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        if (file.delete()) {
+                            MediaScannerConnection.scanFile(StudioEditorActivity.this,
+                                    new String[]{file.getAbsolutePath()}, null, null);
+                            announceLong("Deleted");
+                        }
+                    }
+                }))
+                .show();
+    }
+
+    private boolean fitTrimWav(File wav, List<long[]> parts, AtomicBoolean cancel) throws IOException {
+        boolean openEnd = parts.get(parts.size() - 1)[1] == Long.MAX_VALUE;
+        boolean exact = WavParts.fit(wav, trimExpectedMs, openEnd, parts.size(), cancel);
+        long[] i = WavParts.info(wav);
+        Logger.log("Trim WAV: " + i[2] + " samples at " + i[0] + " Hz, selected " + trimExpectedMs + " ms, exact "
+                + exact);
+        return exact;
+    }
+
+    private File checkTrimmed(MediaTranscoder.Job job, File m4a, AtomicBoolean cancel) throws Exception {
+        int delay = com.wajeeh.fmedit.AacDelay.of(job);
+        long[] size = decodedSize(m4a, cancel);
+        long rate = size[0], frames = size[2];
+        MediaTranscoder.Progress quiet = new MediaTranscoder.Progress() {
+            @Override public void onProgress(int p) {
+            }
+        };
+        long wanted = trimExpectedMs * rate;
+        boolean exact = frames * 1000 == wanted;
+        Logger.log("Trim M4A check on " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL
+                + ", Android " + android.os.Build.VERSION.RELEASE + ": encoder delay " + delay
+                + " samples, sample rate " + rate + " Hz, wanted " + (wanted / 1000.0) + " samples, got " + frames
+                + ", extra (padding) " + (frames - wanted / 1000.0) + ", length " + (frames * 1000.0 / rate)
+                + " ms, exact " + exact);
+        if (exact) return m4a;
+        File untouched = untouchedCopy();
+        if (delay >= 0 && untouched.exists()) {
+            try {
+                copyFile(untouched, m4a);
+                Mp4Length.setGapless(m4a, trimExpectedMs * 1000L, delay);
+                long[] i = decodedSize(m4a, cancel);
+                Logger.log("Trim M4A second check: " + i[2] + " samples at " + i[0] + " Hz");
+                if (i[2] * 1000 == trimExpectedMs * i[0]) return m4a;
+            } catch (IOException e) {
+                Logger.log("Trim M4A second way failed", e);
+            }
+        }
+        if (!m4a.delete()) throw new IOException("The inexact M4A could not be removed");
+        List<long[]> parts = new java.util.ArrayList<long[]>();
+        for (MediaTranscoder.Clip c : job.clips) {
+            parts.add(new long[]{c.startUs / 1000, c.endUs < 0 ? Long.MAX_VALUE : c.endUs / 1000});
+        }
+        String name = m4a.getName();
+        File wav = Util.uniqueFile(m4a.getParentFile(), name.substring(0, name.lastIndexOf('.')) + ".wav");
+        boolean ok = false;
+        try {
+            com.wajeeh.fmedit.WavTrim.run(this, uri, parts, wav, cancel, quiet);
+            wavKeptRealLength = !fitTrimWav(wav, parts, cancel);
+            ok = !cancel.get();
+        } finally {
+            if (!ok) wav.delete();
+        }
+        return wav;
+    }
+
+    private void runWav(final List<long[]> parts, final File out) {
+        if (player != null) player.pause();
+        exporting = true;
+        final AtomicBoolean cancel = new AtomicBoolean(false);
+        shrinkCancel = cancel;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        final long srcSize = sourceSize();
+        progressDlg = new AlertDialog.Builder(this)
+                .setTitle("Please wait")
+                .setMessage("Processing, 0 percent done")
+                .setCancelable(false)
+                .setNegativeButton("Cancel", Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        cancel.set(true);
+                        finishExport();
+                    }
+                }))
+                .create();
+        progressDlg.show();
+        new Thread(new Runnable() {
+            @Override public void run() {
+                Throwable err = null;
+                boolean exact = true;
+                try {
+                    com.wajeeh.fmedit.WavTrim.run(StudioEditorActivity.this, uri, parts, out, cancel,
+                            new MediaTranscoder.Progress() {
+                                @Override public void onProgress(final int p) {
+                                    runOnUiThread(new Runnable() {
+                                        @Override public void run() {
+                                            if (progressDlg != null && !cancel.get()) {
+                                                progressDlg.setMessage("Processing, " + p + " percent done");
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                    if (!cancel.get()) exact = fitTrimWav(out, parts, cancel);
+                } catch (Throwable t) {
+                    err = t;
+                }
+                final Throwable fe = err;
+                final boolean isExact = exact;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (cancel.get() || fe != null) out.delete();
+                        if (cancel.get() || isFinishing()) return;
+                        finishExport();
+                        if (fe == null) {
+                            exportDone(out, srcSize);
+                            if (!isExact) announceLong("Note: the file ends earlier or later than the selected time, "
+                                    + "because its real length differs from the length shown. All real sound was kept.");
+                        } else {
+                            Logger.log("Trim WAV export error", fe);
+                            announceLong("This file could not be saved as WAV: " + fe.getMessage()
+                                    + ". No file was kept. Details are in the log file.");
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void exportDone(final File out, long srcSize) {
+        Util.changeStamp = System.currentTimeMillis();
+        try {
+            MediaScannerConnection.scanFile(this, new String[]{out.getAbsolutePath()}, null, null);
+        } catch (Throwable ignored) {
+        }
+        String msg = "Saved as a new file:\n" + out.getName() + "\nFolder: " + out.getParentFile().getName() + "\nSize: "
+                + Util.humanSize(out.length());
+        if (srcSize > 0) msg += "\nOriginal size: " + Util.humanSize(srcSize);
+        if ("Trim".equals(out.getParentFile().getName())) {
+            msg += "\nSelected length: " + fmt(trimExpectedMs) + "\nSaved file length: " + savedLength(out);
+        }
+        Logger.log("Media Studio export done: " + out.getAbsolutePath() + " " + out.length());
+        new AlertDialog.Builder(this)
+                .setTitle("Done")
+                .setMessage(msg)
+                .setPositiveButton("Open the new file", Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        Intent i = new Intent(StudioEditorActivity.this, StudioEditorActivity.class);
+                        i.putExtra("path", out.getAbsolutePath());
+                        startActivity(i);
+                        finish();
+                    }
+                }))
+                .setNeutralButton("Share", Tap.w(new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        Util.share(StudioEditorActivity.this, out);
+                    }
+                }))
+                .setNegativeButton("Done, back to the tools", null)
+                .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    @Override public void onDismiss(DialogInterface d) {
+                        toolFinished();
+                    }
+                })
+                .show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        handler.post(ticker);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (!exporting && player != null) player.pause();
+        handler.removeCallbacks(ticker);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (shrinkCancel != null) shrinkCancel.set(true);
+        handler.removeCallbacks(ticker);
+        if (player != null) {
+            player.release();
+            player = null;
+        }
+        super.onDestroy();
+    }
+}
