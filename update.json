@@ -1,4 +1,4 @@
 {
-  "versionName": "1.129960746",
-  "whatsNew": "اس کے اندر چند ایک bug کو fix کیا گیا ہے اور accessibility کو تھوڑا سا improve کیا گیا ہے۔"
+  "versionName": "1.129960747",
+  "whatsNew": "اب تمام ٹولز کے فولڈر ایک ہی بڑے فولڈر کے اندر بنیں گے۔ میں نے اس کا نام \"File Manager Audio Video Tools\" رکھا ہے۔\nInternal Storage ← File Manager Audio Video Tools کے اندر:\nTrim\n‏Auto Trim (اس کے اندر ہر بار کا الگ فولڈر)\nChange speed\nVolume\nMute video\nExtract the sound\nReduce file size\nFade in and fade out\nJoin videos\nJoin audio files\nAudio to Video\nऔर इसके अंदर दो चीज़ें अपडेट ये किया कि डॉक्यूमेंट्स के अंदर एक More option के अंदर चेकबॉक्स होगा। जिस चेकबॉक्स के काम ये होगा कि ये इस पे चेक लगाने के बाद आप स्पेशल फाइल्स के नाम से आपको जितने भी APK हैं, कंप्यूटर की एक्स फाइल हैं, NVDA स्क्रीन रीडर के ऐडऑन हैं, ये तमाम चीज़ें आपको नजर आएंगी। ठीक है, hidden और वैसे भी। और दूसरा थोड़ा सा ऐसे बेहतर किया गया है, hidden वाले चेकबॉक्स को। जब हमने चेक लगाया हो तो सिर्फ जिस एरिया में चेक लगाया है, मतलब audios में लगाया है तो audio सिर्फ आएं, videos में लगाया है तो videos सिर्फ आएं hidden। तो ये इस तरह से काम करेगा। और इस चीज़ को थोड़ा सा और बेहतर किया गया है और accessibility को थोड़ा सा improve किया गया है"
 }
